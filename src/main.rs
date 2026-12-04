@@ -1,4 +1,5 @@
 use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, Model, Release, Revision, StreamDocument, detect_container};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
@@ -206,20 +207,92 @@ fn write_view(model: &Model, format: ImportFormat) -> io::Result<()> {
     io::stdout().lock().write_all(view.as_bytes())
 }
 
+fn clipboard_preamble(file: &[u8]) -> Option<&[u8]> {
+    fn skip_header_string(file: &[u8], offset: usize) -> Option<usize> {
+        let header = file.get(offset..offset + 4)?;
+        if header[..3] != [0xff, 0xfe, 0xff] || header[3] == 255 {
+            return None;
+        }
+        let end = offset + 4 + 2 * usize::from(header[3]);
+        file.get(..end).map(|_| end)
+    }
+
+    let offset = skip_header_string(file, 0)?;
+    let offset = skip_header_string(file, offset)? + 16; // Model GUID.
+    let offset = skip_header_string(file, offset)?;
+    file.get(offset..offset + 4)
+}
+
+// Clipboard-only stream files can store Paste/Transform as 13 doubles under type
+// 0x14. Skpwright reads arrays of doubles, so keep every coefficient and use
+// that representation before passing the archive to the strict file reader.
+const CLIPBOARD_TRANSFORM_TAG: &[u8] = b"\xff\xfe\xff\x05P\0a\0s\0t\0e\0\xff\xfe\xff\x09T\0r\0a\0n\0s\0f\0o\0r\0m\0\x14";
+
+fn clipboard_stream_model(file: &[u8]) -> Option<Cow<'_, [u8]>> {
+    const COUNT: usize = 13;
+    let mut matches = file.windows(CLIPBOARD_TRANSFORM_TAG.len())
+        .enumerate().filter(|(_, bytes)| *bytes == CLIPBOARD_TRANSFORM_TAG);
+    let Some((offset, _)) = matches.next() else { return Some(Cow::Borrowed(file)); };
+    if matches.next().is_some() { return None; }
+    let type_offset = offset + CLIPBOARD_TRANSFORM_TAG.len() - 1;
+    let end = type_offset + 1 + COUNT * 8;
+    let coefficients = file.get(type_offset + 1..end)?;
+    let tail = file.get(end..)?;
+    if !tail.starts_with(b"\xff\xfe\xff") { return None; }
+    let mut normalized = Vec::with_capacity(file.len() + COUNT + 4);
+    normalized.extend_from_slice(&file[..type_offset]);
+    normalized.push(0x0b); // Attribute array.
+    normalized.extend_from_slice(&(COUNT as u32).to_le_bytes());
+    for coefficient in coefficients.chunks_exact(8) {
+        normalized.push(0x06); // Float64 attribute.
+        normalized.extend_from_slice(coefficient);
+    }
+    normalized.extend_from_slice(tail);
+    Some(Cow::Owned(normalized))
+}
+
 fn main() -> io::Result<()> {
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
+    let clipboard_read = operation == "read-clipboard";
     let limit = match operation.as_str() {
         "read" => IMPORT_FILE_LIMIT,
-        "write-model" => 64 * 1024 * 1024,
+        "read-clipboard" => IMPORT_FILE_LIMIT + 4,
+        "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
     let mut bytes = Vec::new();
     io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit { std::process::exit(SIZE_LIMIT_EXIT); }
+    if operation == "write-clipboard" {
+        if arguments.next().is_some() { std::process::exit(3); }
+        let file = export::write_model(&bytes, "2020").unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(3)
+        });
+        if file.len() as u64 + 4 > LIMIT { std::process::exit(SIZE_LIMIT_EXIT); }
+        let Some(preamble) = clipboard_preamble(&file) else { std::process::exit(3); };
+        let mut output = io::stdout().lock();
+        output.write_all(preamble)?;
+        return output.write_all(&file);
+    }
+    let model_bytes = if clipboard_read {
+        if arguments.next().is_some() { std::process::exit(3); }
+        let Some(model_bytes) = bytes.get(4..) else { std::process::exit(2); };
+        model_bytes
+    } else {
+        &bytes[..]
+    };
+    let normalized = if clipboard_read && detect_container(model_bytes) == Container::Stream {
+        clipboard_stream_model(model_bytes).unwrap_or_else(|| std::process::exit(2))
+    } else {
+        Cow::Borrowed(model_bytes)
+    };
+    let bytes = normalized.as_ref();
+    let operation = if clipboard_read { "read" } else { operation.as_str() };
     if operation == "write-model" {
         if let Some(version) = arguments.next().filter(|_| arguments.next().is_none()) {
-            match export::write_model(&bytes, &version) {
+            match export::write_model(bytes, &version) {
                 Ok(file) if file.len() as u64 <= LIMIT => return io::stdout().lock().write_all(&file),
                 Err(error) => eprintln!("{error}"),
                 _ => eprintln!("SKP exceeds export size limit"),
@@ -227,16 +300,16 @@ fn main() -> io::Result<()> {
         }
         std::process::exit(3);
     }
-    if detect_container(&bytes) == Container::Zip {
+    if detect_container(bytes) == Container::Zip {
         if operation != "read" || arguments.next().is_some() {
             std::process::exit(3);
         }
-        let Ok(document) = Document::open(&bytes) else { std::process::exit(2) };
+        let Ok(document) = Document::open(bytes) else { std::process::exit(2) };
         if !document.revision().is_some_and(|revision| revision.number() <= Revision::NEWEST.number()) {
             eprintln!("Unsupported ZIP model revision");
             std::process::exit(3);
         }
-        if let Err(error) = document.verify(&bytes) {
+        if let Err(error) = document.verify(bytes) {
             eprintln!("Archive grammar check failed: {error}");
             std::process::exit(3);
         }
@@ -249,7 +322,7 @@ fn main() -> io::Result<()> {
         }
         return write_view(&model, ImportFormat::Zip);
     }
-    let Ok(mut document) = StreamDocument::open(&bytes) else { std::process::exit(2) };
+    let Ok(mut document) = StreamDocument::open(bytes) else { std::process::exit(2) };
     let Ok(model) = document.model() else { std::process::exit(2) };
     if let Err(error) = document.verify() {
         eprintln!("File grammar check failed: {error}");
@@ -267,7 +340,7 @@ fn main() -> io::Result<()> {
         eprintln!("Expected SKP 2020");
         std::process::exit(3);
     }
-    let axis_count = match operation.as_str() {
+    let axis_count = match operation {
         "write-x" => 1,
         "write-translation" | "write-placement-z" => 3,
         _ => std::process::exit(3),
@@ -342,4 +415,35 @@ fn main() -> io::Result<()> {
         std::process::exit(3);
     }
     io::stdout().lock().write_all(&output)
+}
+
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{CLIPBOARD_TRANSFORM_TAG, clipboard_stream_model};
+
+    #[test]
+    fn normalizes_a_clipboard_transform_without_changing_its_coefficients() {
+        let mut archive = CLIPBOARD_TRANSFORM_TAG.to_vec();
+        let coefficients: Vec<_> = (0..13).map(|i| (f64::from(i) - 6.5).to_le_bytes()).collect();
+        for coefficient in &coefficients {
+            archive.extend_from_slice(coefficient);
+        }
+        let tail = [0xff, 0xfe, 0xff, 0, 7];
+        archive.extend_from_slice(&tail);
+
+        let normalized = clipboard_stream_model(&archive).unwrap();
+        let start = CLIPBOARD_TRANSFORM_TAG.len() - 1;
+        assert_eq!(&normalized[..start], &CLIPBOARD_TRANSFORM_TAG[..start]);
+        assert_eq!(&normalized[start..start + 5], &[0x0b, 13, 0, 0, 0]);
+        for (record, coefficient) in normalized[start + 5..normalized.len() - tail.len()]
+            .chunks_exact(9).zip(coefficients)
+        {
+            assert_eq!(record[0], 0x06);
+            assert_eq!(&record[1..], &coefficient);
+        }
+        assert!(normalized.ends_with(&tail));
+        assert!(clipboard_stream_model(&archive[..archive.len() - tail.len()]).is_none());
+        assert!(clipboard_stream_model(&[archive.clone(), archive].concat()).is_none());
+    }
 }
