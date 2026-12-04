@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "importExtensions": [
+    ".skp"
+  ],
+  "exportVersions": [
+    "modern",
+    "2020",
+    "2019",
+    "2017"
+  ],
+  "exportPlacements2020": true
+}
