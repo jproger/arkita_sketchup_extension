@@ -59,3 +59,26 @@ configuration. Both scripts run Cargo offline.
 The bridge runs in a separate process. The catalogue pipeline needs support for
 this executable before it can accept the manifest, build the source and sign
 the resulting binary.
+
+### Progression de la conversion / Conversion progress
+
+Le résultat de la conversion reste sur `stdout`. Le connecteur écrit sur
+`stderr` une ligne ASCII par événement, terminée par un saut de ligne.
+
+```text
+arkita-progress-v1 read
+arkita-progress-v1 convert
+arkita-progress-v1 convert 45
+arkita-progress-v1 write
+```
+
+Le pourcentage de `convert` est facultatif. Il exprime le travail de conversion
+mesuré et doit progresser de 0 à 100. Arkita choisit les libellés, affiche une
+barre indéterminée quand la mesure manque et peut arrêter le processus à la
+demande de l’utilisateur. Les autres lignes de `stderr` sont des diagnostics.
+
+The result stays on `stdout`. The bridge writes one newline-terminated ASCII
+line per progress event to `stderr`. The optional `convert` percentage tracks
+measured work from 0 to 100. Arkita chooses the visible labels, uses an
+indeterminate bar when measurements are unavailable and can stop the process
+if the user cancels. Other lines on `stderr` are diagnostics.

@@ -30,6 +30,15 @@ enum ImportFormat {
     Zip,
 }
 
+fn report_progress(phase: &str, percent: Option<usize>) {
+    // Standard output remains reserved for the converted model.
+    let mut diagnostics = io::stderr().lock();
+    let _ = match percent {
+        Some(value) => writeln!(diagnostics, "arkita-progress-v1 {phase} {value}"),
+        None => writeln!(diagnostics, "arkita-progress-v1 {phase}"),
+    };
+}
+
 fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
@@ -102,6 +111,18 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
     let placement_key = |slot: Option<usize>, pid: u32| -> Option<usize> {
         if modern { (pid != 0).then_some(pid as usize) } else { slot }
     };
+    let total = model.geometry.iter().map(|run|
+        1 + run.mesh.edges.len() + run.mesh.faces.len()).sum::<usize>() + model.instances.len();
+    let mut completed = 0;
+    let mut previous = 0;
+    let mut advance = || {
+        completed += 1;
+        let percent = completed * 100 / total;
+        if percent > previous {
+            report_progress("convert", Some(percent));
+            previous = percent;
+        }
+    };
     let mut root_count = 0;
     for run in &model.geometry {
         let owner = match run.def_index {
@@ -139,6 +160,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
             edges.push(format!("[{},{},{},{},{},{},{},{},{}]",
                 edge.v0, edge.v1, edge.hidden, edge.casts_shadows, edge.receives_shadows,
                 tag(edge.layer)?, edge.soft, edge.smooth, curve_index));
+            advance();
         }
         let curves: Vec<_> = run.curves.iter().zip(members).map(|(curve, actual)| {
             if actual == 0 || actual != curve.members {
@@ -166,6 +188,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
             faces.push(format!("[{:?},{},{},{},{},{},{},{:?}]", face.outer,
                 material(face.front_material)?, material(face.back_material)?, face.hidden,
                 face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes));
+            advance();
         }
         let points: Vec<_> = run.guide_points.iter().map(|point| {
             Some(format!("[{:?},{:?},{},{},{},{},{},{}]", point.point_m, point.anchor_m, point.flag,
@@ -173,6 +196,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
         }).collect::<Option<_>>()?;
         meshes.push(format!("[{owner},{:?},[{}],[{}],[{}],[{}]]",
             run.mesh.vertices, edges.join(","), faces.join(","), curves.join(","), points.join(",")));
+        advance();
     }
     if root_count != 1 { eprintln!("Expected one root entity list, got {root_count}"); return None; }
     let mut instances = Vec::new();
@@ -190,6 +214,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
             definition(item.defref as usize)?, pid, quote(item.name.as_deref()?),
             item.is_group?, material(item.material)?, tag(item.layer?)?, item.hidden?, item.locked?,
             item.casts_shadows?, item.receives_shadows?));
+        advance();
     }
     if !parent_by_slot.is_empty() { return None; }
     let placement_export = matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
@@ -204,6 +229,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
 fn write_view(model: &Model, format: ImportFormat) -> io::Result<()> {
     let Some(view) = read_view(model, format) else { std::process::exit(3) };
     if view.len() as u64 > LIMIT { std::process::exit(VIEW_LIMIT_EXIT); }
+    report_progress("write", None);
     io::stdout().lock().write_all(view.as_bytes())
 }
 
@@ -261,9 +287,11 @@ fn main() -> io::Result<()> {
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
+    report_progress("read", None);
     let mut bytes = Vec::new();
     io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit { std::process::exit(SIZE_LIMIT_EXIT); }
+    report_progress("convert", None);
     if operation == "write-clipboard" {
         if arguments.next().is_some() { std::process::exit(3); }
         let file = export::write_model(&bytes, "2020").unwrap_or_else(|error| {
@@ -272,6 +300,7 @@ fn main() -> io::Result<()> {
         });
         if file.len() as u64 + 4 > LIMIT { std::process::exit(SIZE_LIMIT_EXIT); }
         let Some(preamble) = clipboard_preamble(&file) else { std::process::exit(3); };
+        report_progress("write", None);
         let mut output = io::stdout().lock();
         output.write_all(preamble)?;
         return output.write_all(&file);
@@ -293,7 +322,10 @@ fn main() -> io::Result<()> {
     if operation == "write-model" {
         if let Some(version) = arguments.next().filter(|_| arguments.next().is_none()) {
             match export::write_model(bytes, &version) {
-                Ok(file) if file.len() as u64 <= LIMIT => return io::stdout().lock().write_all(&file),
+                Ok(file) if file.len() as u64 <= LIMIT => {
+                    report_progress("write", None);
+                    return io::stdout().lock().write_all(&file);
+                },
                 Err(error) => eprintln!("{error}"),
                 _ => eprintln!("SKP exceeds export size limit"),
             }
@@ -414,6 +446,7 @@ fn main() -> io::Result<()> {
     }) {
         std::process::exit(3);
     }
+    report_progress("write", None);
     io::stdout().lock().write_all(&output)
 }
 
