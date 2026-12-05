@@ -37,3 +37,25 @@ Some SketchUp features are outside the import and export coverage. Keep the orig
 - [GPL-3.0-only](LICENSE)
 - [Skpwright](https://github.com/hew3d/skpwright), GPL-3.0-only
 - Les versions exactes des dépendances sont dans `Cargo.lock`. Exact dependency versions are listed in `Cargo.lock`.
+
+## Préparation de la soumission / Submission preparation
+
+Le fichier `manifest.json` décrit la soumission du code source. Le profil Cargo
+utilise Rust 1.100.0, les outils Visual C++ x64 et les dépendances de `Cargo.lock`
+préchargées dans le cache Cargo. `scripts/build.ps1` produit le connecteur
+Windows x64 sous `out/`. `scripts/test.ps1` exécute la suite Rust dans la
+même configuration. Les deux scripts utilisent Cargo hors ligne.
+
+L’installation reste celle d’un connecteur exécuté dans un processus séparé.
+Le parcours catalogue doit prendre en charge cet exécutable pour que le
+manifeste puisse être accepté et que la compilation soit suivie de la signature.
+
+The `manifest.json` describes the source submission. The Cargo profile uses
+Rust 1.100.0, x64 Visual C++ tools, and the dependencies in `Cargo.lock`
+preloaded in the Cargo cache. `scripts/build.ps1` builds the Windows x64 bridge
+under `out/`. `scripts/test.ps1` runs the Rust test suite in the same
+configuration. Both scripts run Cargo offline.
+
+The bridge runs in a separate process. The catalogue pipeline needs support for
+this executable before it can accept the manifest, build the source and sign
+the resulting binary.

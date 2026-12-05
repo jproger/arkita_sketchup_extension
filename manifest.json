@@ -1,0 +1,15 @@
+{
+  "kind": "arkita-extension",
+  "schemaVersion": 1,
+  "name": "SketchUp Compatibility",
+  "version": "0.1.0",
+  "description": "Import SketchUp models and export compatible SketchUp files from Arkita.",
+  "icon": "assets/sketchup-icon.webp",
+  "preview": "assets/sketchup-preview.webp",
+  "build": {
+    "profile": "cargo",
+    "entry": "scripts/build.ps1",
+    "test": "scripts/test.ps1",
+    "artifact": "out/archita-skp-local-bridge.exe"
+  }
+}
