@@ -59,7 +59,7 @@ fn lookup<T: Copy>(map: &HashMap<&str, T>, value: &Value) -> Result<T> {
     let id = text(value)?;
     map.get(id)
         .copied()
-        .ok_or_else(|| format!("Unresolved record {id}"))
+        .ok_or_else(|| format!("Unresolved record {}", id.chars().take(128).collect::<String>()))
 }
 
 fn optional<T: Copy>(map: &HashMap<&str, T>, value: &Value) -> Result<Option<T>> {
@@ -684,6 +684,9 @@ mod tests {
         });
         for version in ["2017", "2019", "2020", "modern"] {
             let bytes = write_model(&serde_json::to_vec(&document).unwrap(), version).unwrap();
+            if version == "modern" {
+                crate::zip_budget::check(&bytes).unwrap();
+            }
             let decoded = Model::parse(&bytes).unwrap();
             let face = &decoded
                 .geometry

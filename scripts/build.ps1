@@ -3,7 +3,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $targetDirectory = Join-Path $root 'target'
 $artifact = 'archita-skp-local-bridge.exe'
-$cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source
+. (Join-Path $PSScriptRoot 'toolchain.ps1')
+$cargo = Get-ArkitaCargo
 
 & $cargo build --manifest-path (Join-Path $root 'Cargo.toml') --locked --offline --release --target $target --target-dir $targetDirectory
 if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }

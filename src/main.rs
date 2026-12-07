@@ -1,9 +1,16 @@
 use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, Model, Release, Revision, StreamDocument, detect_container};
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
 
 mod export;
+#[cfg(windows)]
+mod process_budget;
+mod zip_budget;
+
+macro_rules! diagnostic {
+    ($($arg:tt)*) => { report_diagnostic(format_args!($($arg)*)) };
+}
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const IMPORT_FILE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -39,6 +46,29 @@ fn report_progress(phase: &str, percent: Option<usize>) {
     };
 }
 
+#[derive(Default)]
+struct DiagnosticLine(String);
+
+impl fmt::Write for DiagnosticLine {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for ch in text.chars() {
+            let escaped = ch.escape_default();
+            if self.0.len() + escaped.len() > 240 {
+                self.0.push_str("...");
+                return Err(fmt::Error);
+            }
+            self.0.extend(escaped);
+        }
+        Ok(())
+    }
+}
+
+fn report_diagnostic(message: fmt::Arguments<'_>) {
+    let mut line = DiagnosticLine::default();
+    let _ = line.write_fmt(message);
+    let _ = writeln!(io::stderr().lock(), "arkita-diagnostic-v1 {}", line.0);
+}
+
 fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
@@ -56,7 +86,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
         warnings.push("metadata");
     }
     if model.units.length_unit > 4 {
-        eprintln!("Unsupported document settings: unit={}, omissions={warnings:?}", model.units.length_unit);
+        diagnostic!("Unsupported document settings: unit={}, omissions={warnings:?}", model.units.length_unit);
         return None;
     }
     if !matches!(format, ImportFormat::Stream(Release::R2020)) {
@@ -64,8 +94,8 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
     }
     let mut materials = Vec::new();
     for material in &model.materials {
-        let Material::Solid { name, rgba, opacity, .. } = material else { eprintln!("Textured material"); return None };
-        if !(0.0..=1.0).contains(opacity) { eprintln!("Invalid material opacity"); return None; }
+        let Material::Solid { name, rgba, opacity, .. } = material else { diagnostic!("Textured material"); return None };
+        if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
         let color = [rgba[0], rgba[1], rgba[2], 255];
         materials.push(if *opacity == 1.0 { format!("[{},{color:?}]", quote(name)) }
             else { format!("[{},{color:?},{opacity}]", quote(name)) });
@@ -134,7 +164,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
             || run.topology.images_placed != 0
             || !run.relationships.is_empty()
         {
-            eprintln!("Unsupported entity list: sections={}, polylines={}, images={}, relations={}",
+            diagnostic!("Unsupported entity list: sections={}, polylines={}, images={}, relations={}",
                 run.sections.len(), run.polylines.len(),
                 run.images.len().max(run.topology.images_placed), run.relationships.len());
             return None;
@@ -181,7 +211,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
         for face in &run.mesh.faces {
             // This bridge has already refused textured materials. UV data on solid faces has no visible effect.
             if !(3..=128).contains(&face.outer.len()) || face.holes.iter().any(|ring| !(3..=128).contains(&ring.len())) {
-                eprintln!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
+                diagnostic!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
                     face.holes.iter().map(Vec::len).max().unwrap_or(0));
                 return None;
             }
@@ -198,7 +228,7 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
             run.mesh.vertices, edges.join(","), faces.join(","), curves.join(","), points.join(",")));
         advance();
     }
-    if root_count != 1 { eprintln!("Expected one root entity list, got {root_count}"); return None; }
+    if root_count != 1 { diagnostic!("Expected one root entity list, got {root_count}"); return None; }
     let mut instances = Vec::new();
     for (index, item) in model.instances.iter().enumerate() {
         let owner = parent_by_slot.remove(&placement_key(item.slot, item.pid)?).unwrap_or(-1);
@@ -278,6 +308,11 @@ fn clipboard_stream_model(file: &[u8]) -> Option<Cow<'_, [u8]>> {
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(windows)]
+    if let Err(error) = process_budget::apply() {
+        diagnostic!("Unable to apply Windows conversion limits: {error}");
+        std::process::exit(6);
+    }
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
     let clipboard_read = operation == "read-clipboard";
@@ -295,7 +330,7 @@ fn main() -> io::Result<()> {
     if operation == "write-clipboard" {
         if arguments.next().is_some() { std::process::exit(3); }
         let file = export::write_model(&bytes, "2020").unwrap_or_else(|error| {
-            eprintln!("{error}");
+            diagnostic!("{error}");
             std::process::exit(3)
         });
         if file.len() as u64 + 4 > LIMIT { std::process::exit(SIZE_LIMIT_EXIT); }
@@ -326,8 +361,8 @@ fn main() -> io::Result<()> {
                     report_progress("write", None);
                     return io::stdout().lock().write_all(&file);
                 },
-                Err(error) => eprintln!("{error}"),
-                _ => eprintln!("SKP exceeds export size limit"),
+                Err(error) => diagnostic!("{error}"),
+                _ => diagnostic!("SKP exceeds export size limit"),
             }
         }
         std::process::exit(3);
@@ -336,20 +371,28 @@ fn main() -> io::Result<()> {
         if operation != "read" || arguments.next().is_some() {
             std::process::exit(3);
         }
+        match zip_budget::check(bytes) {
+            Ok(()) => {},
+            Err(zip_budget::ZipBudgetError::Invalid) => std::process::exit(2),
+            Err(zip_budget::ZipBudgetError::TooLarge) => {
+                diagnostic!("SketchUp archive exceeds the conversion budget");
+                std::process::exit(VIEW_LIMIT_EXIT);
+            },
+        }
         let Ok(document) = Document::open(bytes) else { std::process::exit(2) };
         if !document.revision().is_some_and(|revision| revision.number() <= Revision::NEWEST.number()) {
-            eprintln!("Unsupported ZIP model revision");
+            diagnostic!("Unsupported ZIP model revision");
             std::process::exit(3);
         }
         if let Err(error) = document.verify(bytes) {
-            eprintln!("Archive grammar check failed: {error}");
+            diagnostic!("Archive grammar check failed: {error}");
             std::process::exit(3);
         }
         let Ok(model) = document.model() else { std::process::exit(2) };
         if let Some(diagnostic) = model.diagnostics.iter().find(|diagnostic| {
             diagnostic.is_desync() || matches!(diagnostic, Diagnostic::NewerRevision { .. })
         }) {
-            eprintln!("Incomplete model: {diagnostic:?}");
+            diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
         return write_view(&model, ImportFormat::Zip);
@@ -357,19 +400,19 @@ fn main() -> io::Result<()> {
     let Ok(mut document) = StreamDocument::open(bytes) else { std::process::exit(2) };
     let Ok(model) = document.model() else { std::process::exit(2) };
     if let Err(error) = document.verify() {
-        eprintln!("File grammar check failed: {error}");
+        diagnostic!("File grammar check failed: {error}");
         std::process::exit(3);
     }
     let Some(release) = model.release() else { std::process::exit(3) };
     if operation == "read" && arguments.next().is_none() {
         if model.diagnostics.iter().any(Diagnostic::is_desync) {
-            eprintln!("Incomplete model");
+            diagnostic!("Incomplete model");
             std::process::exit(3);
         }
         return write_view(&model, ImportFormat::Stream(release));
     }
     if release != Release::R2020 {
-        eprintln!("Expected SKP 2020");
+        diagnostic!("Expected SKP 2020");
         std::process::exit(3);
     }
     let axis_count = match operation {
@@ -478,5 +521,20 @@ mod clipboard_tests {
         assert!(normalized.ends_with(&tail));
         assert!(clipboard_stream_model(&archive[..archive.len() - tail.len()]).is_none());
         assert!(clipboard_stream_model(&[archive.clone(), archive].concat()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::DiagnosticLine;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn diagnostics_are_single_line_and_bounded() {
+        let mut line = DiagnosticLine::default();
+        line.write_str("first\nsecond\r\u{1b}").unwrap();
+        assert_eq!(line.0, "first\\nsecond\\r\\u{1b}");
+        assert!(line.write_str(&"x".repeat(256)).is_err());
+        assert!(line.0.len() <= 243);
     }
 }

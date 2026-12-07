@@ -76,9 +76,17 @@ Le pourcentage de `convert` est facultatif. Il exprime le travail de conversion
 mesuré et doit progresser de 0 à 100. Arkita choisit les libellés, affiche une
 barre indéterminée quand la mesure manque et peut arrêter le processus à la
 demande de l’utilisateur. Les autres lignes de `stderr` sont des diagnostics.
+Elles commencent par `arkita-diagnostic-v1`, sont bornées et les caractères de contrôle sont échappés.
 
 The result stays on `stdout`. The bridge writes one newline-terminated ASCII
 line per progress event to `stderr`. The optional `convert` percentage tracks
 measured work from 0 to 100. Arkita chooses the visible labels, uses an
 indeterminate bar when measurements are unavailable and can stop the process
 if the user cancels. Other lines on `stderr` are diagnostics.
+They start with `arkita-diagnostic-v1`, have a bounded length, and escape control characters.
+
+### Limites de conversion / Conversion limits
+
+Sous Windows, le connecteur applique au démarrage un plafond de 512 Mio de mémoire engagée et de 60 secondes de temps CPU en mode utilisateur. Il s’arrête si Windows refuse ces limites. Avant l’ouverture d’un fichier SketchUp au format ZIP, il vérifie un maximum de 4 096 entrées, 64 Mio par entrée et 128 Mio décompressés au total. Les données compressées conservées sont limitées à 32 Mio.
+
+On Windows, the bridge applies a 512 MiB committed-memory limit and a 60-second user-mode CPU limit at startup. It exits if Windows cannot apply the limits. Before opening a ZIP-based SketchUp file, the bridge checks a maximum of 4,096 entries, 64 MiB per entry, and 128 MiB of total expanded data. Retained compressed data is limited to 32 MiB.
