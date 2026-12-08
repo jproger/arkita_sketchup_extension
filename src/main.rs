@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, MeshFace, Model, Release, Revision, Side, StreamDocument, detect_container, texture_budget};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
 
@@ -149,9 +150,66 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
     out.write_all(b"]").ok()
 }
 
-fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8, legacy_file_import: bool) -> Option<()> {
-    let textured_clipboard = view_version >= 3 && !legacy_file_import;
+fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<usize>) {
+    let runs: std::collections::HashMap<_, _> = model.geometry.iter()
+        .filter_map(|run| Some((run.def_index?, run))).collect();
+    let mut definitions = HashSet::new();
+    let mut materials = HashSet::new();
+    let mut image_material_references = HashSet::new();
+    let mut remaining = 16 * 1024 * 1024;
+    for (index, definition) in model.definitions.iter().enumerate() {
+        if definition.kind != DefinitionKind::Image {
+            continue;
+        }
+        let Some(run) = definition.map_index.and_then(|key| runs.get(&key)) else { continue; };
+        let mut required = HashSet::new();
+        let valid_face = |face: &MeshFace, references: &mut HashSet<usize>, required: &mut HashSet<usize>| {
+            let Some(slot) = face.front_material else { return false; };
+            let Some((_, material)) = model.material_links.iter().find(|(key, _)| *key == slot) else {
+                return false;
+            };
+            references.insert(*material);
+            let supported = matches!(model.materials.get(*material), Some(Material::Textured {
+                applied_size_in: Some((width, height)), image_bytes: Some(bytes), ..
+            }) if bytes.len() <= texture_budget::MAX_IMAGE_BYTES &&
+                (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")) &&
+                (1e-6..=1e6).contains(&(width * 0.0254)) &&
+                (1e-6..=1e6).contains(&(height * 0.0254)));
+            if supported {
+                required.insert(*material);
+            }
+            supported
+        };
+        let mut valid = !run.mesh.faces.is_empty();
+        for face in &run.mesh.faces {
+            valid &= valid_face(face, &mut image_material_references, &mut required);
+        }
+        if !valid {
+            continue;
+        }
+        let added_bytes = required.difference(&materials).map(|&i| match &model.materials[i] {
+            Material::Textured { image_bytes: Some(bytes), .. } => bytes.len(),
+            _ => 0,
+        }).sum::<usize>();
+        if added_bytes > remaining || materials.union(&required).count() > 64 {
+            continue;
+        }
+        remaining -= added_bytes;
+        materials.extend(required);
+        definitions.insert(index);
+    }
+    (definitions, materials, image_material_references)
+}
+
+fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
+    let legacy_file_import = file_import && !modern;
+    let textured_clipboard = view_version >= 3 && !file_import;
+    let (image_definitions, image_materials, image_material_references) = if file_import && view_version >= 3 {
+        image_resources(model)
+    } else {
+        (HashSet::new(), HashSet::new(), HashSet::new())
+    };
     let has_persistent_ids = match format {
         ImportFormat::Stream(release) => release.has_pids(),
         ImportFormat::Zip => true,
@@ -187,7 +245,8 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                 out.write_all(b"]").ok()?;
             }
             Material::Textured { name, applied_size_in: Some((width, height)), image_bytes: Some(image),
-                avg_rgba, texture_avg_rgba, colorized, colorize_type, opacity, .. } if textured_clipboard => {
+                avg_rgba, texture_avg_rgba, colorized, colorize_type, opacity, .. }
+                if textured_clipboard || image_materials.contains(&index) => {
                 let mime = if image.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
                     else if image.starts_with(b"\xff\xd8\xff") { "image/jpeg" }
                     else { diagnostic!("Unsupported texture image format"); return None; };
@@ -212,9 +271,13 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                     "source": texture_avg_rgba,
                 }));
                 serde_json::to_writer(&mut *out, &colorization).ok()?;
+                if image_materials.contains(&index) {
+                    out.write_all(b",\"placedImage\":true").ok()?;
+                }
                 out.write_all(b"}]").ok()?;
             }
-            Material::Textured { name, avg_rgba, opacity, .. } if legacy_file_import => {
+            Material::Textured { name, avg_rgba, opacity, .. }
+                if legacy_file_import || image_material_references.contains(&index) => {
                 if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
                 if !warnings.contains(&"textures") {
                     warnings.push("textures");
@@ -247,11 +310,12 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
     out.write_all(b"],\"definitions\":[").ok()?;
     let mut definition_indices = Vec::with_capacity(model.definitions.len());
     let mut written_definitions = 0;
-    for item in &model.definitions {
+    for (index, item) in model.definitions.iter().enumerate() {
         let group = match item.kind {
             DefinitionKind::Component => false,
             DefinitionKind::Group => true,
-            DefinitionKind::Image if legacy_file_import => {
+            DefinitionKind::Image if image_definitions.contains(&index) => false,
+            DefinitionKind::Image if file_import => {
                 if !warnings.contains(&"images") {
                     warnings.push("images");
                 }
@@ -266,7 +330,11 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         definition_indices.push(Some(written_definitions));
         out.separate(written_definitions)?;
         written_definitions += 1;
-        write!(out, "[{},{},{}]", JsonString(&item.name), JsonString(&item.description), group).ok()?;
+        write!(out, "[{},{},{}", JsonString(&item.name), JsonString(&item.description), group).ok()?;
+        if image_definitions.contains(&index) {
+            out.write_all(b",true").ok()?;
+        }
+        out.write_all(b"]").ok()?;
     }
     let source_definition = |reference: usize| -> Option<usize> {
         model.definition_links.iter().find(|(key, _)| *key as usize == reference).map(|(_, index)| *index)
@@ -310,7 +378,10 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
     let mut written_runs = 0;
     let mut omitted_images = 0;
     let mut omitted_faces = 0;
+    let mut image_placements = Vec::new();
     for run in &model.geometry {
+        let is_image = run.def_index.and_then(source_definition)
+            .is_some_and(|index| image_definitions.contains(&index));
         let owner = match run.def_index {
             Some(reference) => match definition_indices.get(source_definition(reference)?)? {
                 Some(index) => *index as i64,
@@ -321,17 +392,21 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         if owner == -1 { root_count += 1; }
         let placed_images = run.images.len().max(run.topology.images_placed);
         if !run.sections.is_empty() || !run.polylines.is_empty()
-            || (!legacy_file_import && (placed_images != 0 || !run.relationships.is_empty()))
+            || (!file_import && placed_images != 0)
+            || (!legacy_file_import && !run.relationships.is_empty())
         {
             diagnostic!("Unsupported entity list: sections={}, polylines={}, images={}, relations={}",
                 run.sections.len(), run.polylines.len(),
                 run.images.len().max(run.topology.images_placed), run.relationships.len());
             return None;
         }
-        if placed_images != 0 && !warnings.contains(&"images") {
-            warnings.push("images");
+        omitted_images += placed_images - run.images.len();
+        for image in &run.images {
+            match definition(image.defref as usize) {
+                Some(target) => image_placements.push((owner, target, image)),
+                None => omitted_images += 1,
+            }
         }
-        omitted_images += placed_images;
         for child in &run.placed {
             if parent_by_slot.insert(placement_key(child.slot, child.pid)?, owner).is_some() { return None; }
         }
@@ -381,12 +456,13 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                 return None;
             }
             let front = material(face.front_material)?;
-            let back = material(face.back_material)?;
+            let use_front_on_back = is_image && matches!(face.back_material, None | Some(0));
+            let back = if use_front_on_back { front } else { material(face.back_material)? };
             out.separate(written_faces)?;
             written_faces += 1;
             write!(out, "[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
                 face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes).ok()?;
-            if textured_clipboard {
+            if textured_clipboard || is_image {
                 let material_at = |index: i64| model.materials.get(index as usize);
                 let front_material = material_at(front);
                 let back_material = material_at(back);
@@ -396,7 +472,8 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                     out.write_all(b",[").ok()?;
                     write_face_coordinates(out, face, Side::Front, front_material, &run.mesh.vertices)?;
                     out.write_all(b",").ok()?;
-                    write_face_coordinates(out, face, Side::Back, back_material, &run.mesh.vertices)?;
+                    let back_side = if use_front_on_back { Side::Front } else { Side::Back };
+                    write_face_coordinates(out, face, back_side, back_material, &run.mesh.vertices)?;
                     out.write_all(b"]").ok()?;
                 }
             }
@@ -450,17 +527,32 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         advance();
     }
     if !parent_by_slot.is_empty() { return None; }
+    let has_placed_images = !image_placements.is_empty();
+    for (index, (owner, target, image)) in image_placements.into_iter().enumerate() {
+        let t = image.transform;
+        let pid = if has_persistent_ids { image.pid } else { u32::try_from(model.instances.len() + index + 1).ok()? };
+        if pid == 0 || t[12] != 1.0 || !t.iter().all(|v| v.is_finite()) { return None; }
+        let transform = [t[0], t[3], t[6], 0.0, t[1], t[4], t[7], 0.0, t[2], t[5], t[8],
+            0.0, t[9] / skpwright::INCH, t[10] / skpwright::INCH, t[11] / skpwright::INCH, 1.0];
+        out.separate(model.instances.len() + index)?;
+        write!(out, "[{owner},{target},{pid},\"\",false,{transform:?},-1,{},{},false,{},{}]",
+            tag(image.layer)?, image.hidden, image.casts_shadows, image.receives_shadows).ok()?;
+    }
+    if omitted_images != 0 && !warnings.contains(&"images") {
+        warnings.push("images");
+    }
     if omitted_images != 0 || omitted_faces != 0 {
         diagnostic!("Placed images omitted: {omitted_images}; faces with unsupported boundaries omitted: {omitted_faces}");
     }
-    let placement_export = !textured_clipboard && matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
+    let placement_export = !textured_clipboard && !has_placed_images &&
+        matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
     write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
 
-fn write_view(model: &Model, format: ImportFormat, view_version: u8, legacy_file_import: bool) -> io::Result<()> {
-    let limit = if legacy_file_import { LEGACY_FILE_VIEW_LIMIT } else { LIMIT as usize };
+fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> io::Result<()> {
+    let limit = if file_import && matches!(format, ImportFormat::Stream(_)) { LEGACY_FILE_VIEW_LIMIT } else { LIMIT as usize };
     let mut view = ViewWriter { bytes: Vec::new(), limit, exceeded: false };
-    if read_view(&mut view, model, format, view_version, legacy_file_import).is_none() {
+    if read_view(&mut view, model, format, view_version, file_import).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
             std::process::exit(VIEW_LIMIT_EXIT);
@@ -621,7 +713,8 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Zip, view_version, false);
+        let version = if !clipboard_read && model.geometry.iter().any(|run| !run.images.is_empty()) { 4 } else { view_version };
+        return write_view(&model, ImportFormat::Zip, version, !clipboard_read);
     }
     if operation == "read" && !clipboard_read && arguments.next().is_none() {
         if detect_container(bytes) != Container::Stream {
@@ -768,7 +861,95 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod file_view_tests {
     use super::*;
-    use skpwright::{Definition, GeometryRun};
+    use base64::Engine;
+    use skpwright::{Definition, GeometryRun, ImagePlacement, MeshEdge, PlacedInstance};
+
+    fn placed_image_model(png: &str) -> Model {
+        let mut model = Model::default();
+        model.materials.push(Material::Textured {
+            name: "Transparent image".into(),
+            texture: Some("fixture.png".into()),
+            applied_size_in: Some((2. * skpwright::INCH, 3. * skpwright::INCH)),
+            jpeg_quality: None,
+            image_bytes: Some(std::sync::Arc::new(STANDARD.decode(png).unwrap())),
+            avg_rgba: Some([255; 4]),
+            colorized: false,
+            texture_avg_rgba: Some([255; 4]),
+            colorize_type: 0,
+            opacity: 1.0,
+        });
+        model.material_links.push((1, 0));
+        model.definitions = vec![
+            Definition { kind: DefinitionKind::Image, name: "Picture".into(), map_index: Some(10), ..Default::default() },
+            Definition { name: "Nested picture".into(), map_index: Some(20), ..Default::default() },
+        ];
+        model.definition_links = vec![(10, 0), (20, 1)];
+        let horizontal = [1., 0., 0., 0., 1., 0., 0., 0., 1., 2. * skpwright::INCH, 0., 0., 1.];
+        let vertical = [1., 0., 0., 0., 0., 1., 0., -1., 0., 0., 3. * skpwright::INCH, 0., 1.];
+        let image = |pid, transform| ImagePlacement {
+            pid, defref: 10, transform, hidden: false, layer: 0, casts_shadows: false, receives_shadows: true,
+        };
+        let mut picture = GeometryRun { def_index: Some(10), ..Default::default() };
+        picture.mesh.vertices = vec![[0.,0.,0.], [2.,0.,0.], [2.,3.,0.], [0.,3.,0.]];
+        picture.mesh.edges = [(0,1), (1,2), (2,3), (3,0)].into_iter().enumerate()
+            .map(|(i, (v0, v1))| MeshEdge { pid: 100 + i as u32, v0, v1, ..Default::default() }).collect();
+        picture.mesh.faces.push(MeshFace {
+            pid: 200, outer: vec![0, 1, 2, 3], front_material: Some(1), ..Default::default()
+        });
+        let nested = GeometryRun { def_index: Some(20), images: vec![image(301, vertical)], ..Default::default() };
+        let root = GeometryRun {
+            images: vec![image(300, horizontal)],
+            placed: vec![PlacedInstance { pid: 302, defref: 20, transform: horizontal, ..Default::default() }],
+            ..Default::default()
+        };
+        model.geometry = vec![root, picture, nested];
+        model
+    }
+
+    #[test]
+    fn placed_png_round_trips_in_stream_and_zip_with_both_orientations() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP4z8DwHwgbGMA0EAAAP9cIeY8TiooAAAAASUVORK5CYII=";
+        let model = placed_image_model(png);
+        for (format, bytes) in [
+            (ImportFormat::Stream(Release::R2020), StreamDocument::from_model(&model, Release::R2020).unwrap().write()),
+            (ImportFormat::Zip, Document::from_model(&model).unwrap().write().unwrap()),
+        ] {
+            if let Some(directory) = std::env::var_os("ARKITA_PLACED_IMAGE_FIXTURES") {
+                let name = match format {
+                    ImportFormat::Stream(_) => "placed-image-2020.skp",
+                    ImportFormat::Zip => "placed-image-2026.skp",
+                };
+                std::fs::write(std::path::Path::new(&directory).join(name), &bytes).unwrap();
+            }
+            let parsed = Model::parse(&bytes).unwrap();
+            let mut out = ViewWriter { bytes: Vec::new(), limit: 32768, exceeded: false };
+            assert!(read_view(&mut out, &parsed, format, 4, true).is_some());
+            let view: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+            let expected_warnings = if matches!(format, ImportFormat::Zip) {
+                serde_json::json!(["presentation"])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(view["warnings"], expected_warnings);
+            let texture = &view["materials"][0][3];
+            assert_eq!(texture["placedImage"], true);
+            assert_eq!(texture["mediaType"], "image/png");
+            assert_eq!(texture["image"], png);
+            let picture = view["definitions"].as_array().unwrap().iter().position(|row| row[3] == true).unwrap();
+            let face = &view["meshes"].as_array().unwrap().iter().find(|row| row[0] == picture).unwrap()[3][0];
+            let uv = face[8][0].as_array().unwrap();
+            assert!(uv.iter().any(|uv| (uv[0].as_f64().unwrap() - 1.).abs() < 1e-8));
+            assert!(uv.iter().any(|uv| (uv[1].as_f64().unwrap() - 1.).abs() < 1e-8));
+            let placements: Vec<_> = view["instances"].as_array().unwrap().iter().filter(|row| row[1] == picture).collect();
+            assert_eq!(placements.len(), 2);
+            let root = placements.iter().find(|row| row[0] == -1).unwrap();
+            assert_eq!(root[5][12], 2.);
+            let nested = placements.iter().find(|row| row[0] != -1).unwrap();
+            assert_eq!(nested[5][6], -1.);
+            assert_eq!(nested[5][9], 1.);
+            assert_eq!(nested[5][13], 3.);
+        }
+    }
 
     #[test]
     fn legacy_file_omits_image_definitions_and_preserves_later_mesh_owners() {
