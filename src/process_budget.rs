@@ -8,7 +8,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
-const LARGE_LEGACY_IMPORT_MEMORY_LIMIT: usize = 640 * 1024 * 1024;
+const LARGE_LEGACY_IMPORT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
 pub struct ProcessBudget(HANDLE);
 

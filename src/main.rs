@@ -15,7 +15,7 @@ macro_rules! diagnostic {
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const IMPORT_FILE_LIMIT: u64 = 128 * 1024 * 1024;
-const LEGACY_FILE_VIEW_LIMIT: usize = 48 * 1024 * 1024;
+const LEGACY_FILE_VIEW_LIMIT: usize = 96 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
 #[cfg(windows)]
@@ -245,21 +245,41 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         write!(out, "[{},{},{:?}]", JsonString(&item.name), item.visible, item.rgba).ok()?;
     }
     out.write_all(b"],\"definitions\":[").ok()?;
-    for (index, item) in model.definitions.iter().enumerate() {
-        out.separate(index)?;
+    let mut definition_indices = Vec::with_capacity(model.definitions.len());
+    let mut written_definitions = 0;
+    for item in &model.definitions {
         let group = match item.kind {
             DefinitionKind::Component => false,
             DefinitionKind::Group => true,
-            DefinitionKind::Image => return None,
+            DefinitionKind::Image if legacy_file_import => {
+                if !warnings.contains(&"images") {
+                    warnings.push("images");
+                }
+                definition_indices.push(None);
+                continue;
+            }
+            DefinitionKind::Image => {
+                diagnostic!("Unsupported image definition");
+                return None;
+            }
         };
+        definition_indices.push(Some(written_definitions));
+        out.separate(written_definitions)?;
+        written_definitions += 1;
         write!(out, "[{},{},{}]", JsonString(&item.name), JsonString(&item.description), group).ok()?;
     }
-    let definition = |reference: usize| -> Option<usize> {
+    let source_definition = |reference: usize| -> Option<usize> {
         model.definition_links.iter().find(|(key, _)| *key as usize == reference).map(|(_, index)| *index)
+    };
+    let definition = |reference: usize| -> Option<usize> {
+        *definition_indices.get(source_definition(reference)?)?
     };
     out.write_all(b"],\"guides\":[").ok()?;
     for (index, guide) in model.guides.iter().enumerate() {
-        if guide.bounds != [-1e30, 1e30] || guide.stipple != 0xffff { return None; }
+        if guide.bounds != [-1e30, 1e30] || guide.stipple != 0xffff {
+            diagnostic!("Unsupported guide bounds or stipple");
+            return None;
+        }
         let owner = match guide.def_index {
             Some(reference) => definition(reference)? as i64,
             None => -1,
@@ -287,25 +307,36 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         }
     };
     let mut root_count = 0;
-    for (run_index, run) in model.geometry.iter().enumerate() {
+    let mut written_runs = 0;
+    let mut omitted_images = 0;
+    let mut omitted_faces = 0;
+    for run in &model.geometry {
         let owner = match run.def_index {
-            Some(reference) => definition(reference)? as i64,
+            Some(reference) => match definition_indices.get(source_definition(reference)?)? {
+                Some(index) => *index as i64,
+                None => continue,
+            },
             None => -1,
         };
         if owner == -1 { root_count += 1; }
-        if !run.sections.is_empty() || !run.polylines.is_empty() || !run.images.is_empty()
-            || run.topology.images_placed != 0
-            || (!legacy_file_import && !run.relationships.is_empty())
+        let placed_images = run.images.len().max(run.topology.images_placed);
+        if !run.sections.is_empty() || !run.polylines.is_empty()
+            || (!legacy_file_import && (placed_images != 0 || !run.relationships.is_empty()))
         {
             diagnostic!("Unsupported entity list: sections={}, polylines={}, images={}, relations={}",
                 run.sections.len(), run.polylines.len(),
                 run.images.len().max(run.topology.images_placed), run.relationships.len());
             return None;
         }
+        if placed_images != 0 && !warnings.contains(&"images") {
+            warnings.push("images");
+        }
+        omitted_images += placed_images;
         for child in &run.placed {
             if parent_by_slot.insert(placement_key(child.slot, child.pid)?, owner).is_some() { return None; }
         }
-        out.separate(run_index)?;
+        out.separate(written_runs)?;
+        written_runs += 1;
         write!(out, "[{owner},{:?},[", run.mesh.vertices).ok()?;
         if run.curves.len() > run.mesh.edges.len() { return None; }
         let mut members = vec![0; run.curves.len()];
@@ -338,6 +369,7 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                 (view_version >= 4 && boundary_size.is_none_or(|count| count > ring_limit))
             {
                 if legacy_file_import {
+                    omitted_faces += 1;
                     if !warnings.contains(&"faces") {
                         warnings.push("faces");
                     }
@@ -418,6 +450,9 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         advance();
     }
     if !parent_by_slot.is_empty() { return None; }
+    if omitted_images != 0 || omitted_faces != 0 {
+        diagnostic!("Placed images omitted: {omitted_images}; faces with unsupported boundaries omitted: {omitted_faces}");
+    }
     let placement_export = !textured_clipboard && matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
     write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
@@ -729,6 +764,37 @@ fn main() -> io::Result<()> {
     io::stdout().lock().write_all(&output)
 }
 
+
+#[cfg(test)]
+mod file_view_tests {
+    use super::*;
+    use skpwright::{Definition, GeometryRun};
+
+    #[test]
+    fn legacy_file_omits_image_definitions_and_preserves_later_mesh_owners() {
+        let run = |def_index| GeometryRun { def_index, ..Default::default() };
+        let mut model = Model::default();
+        model.definitions = vec![
+            Definition { kind: DefinitionKind::Image, ..Default::default() },
+            Definition { name: "Component".into(), ..Default::default() },
+        ];
+        model.definition_links = vec![(10, 0), (20, 1)];
+        model.geometry = vec![run(Some(10)), run(Some(20)), run(None)];
+        model.geometry[2].topology.images_placed = 1;
+        let format = ImportFormat::Stream(Release::R2020);
+        let mut out = ViewWriter { bytes: Vec::new(), limit: 4096, exceeded: false };
+        assert!(read_view(&mut out, &model, format, 4, true).is_some());
+        let view: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+        assert_eq!(view["warnings"], serde_json::json!(["images"]));
+        assert_eq!(view["definitions"], serde_json::json!([["Component", "", false]]));
+        assert_eq!(view["meshes"].as_array().unwrap().len(), 2);
+        assert_eq!(view["meshes"][0][0], 0);
+        assert_eq!(view["meshes"][1][0], -1);
+        assert_eq!(view["placementExport"], false);
+        out.bytes.clear();
+        assert!(read_view(&mut out, &model, format, 4, false).is_none());
+    }
+}
 
 #[cfg(test)]
 mod clipboard_tests {
