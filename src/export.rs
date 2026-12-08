@@ -708,7 +708,7 @@ mod tests {
             if version == "modern" {
                 crate::zip_budget::check(&bytes).unwrap();
             }
-            let decoded = skpwright::texture_budget::limited(|| Model::parse(&bytes)).unwrap().unwrap();
+            let mut decoded = skpwright::texture_budget::limited(|| Model::parse(&bytes)).unwrap().unwrap();
             let images = decoded.materials.iter().filter_map(|material| match material {
                 Material::Textured { image_bytes, .. } => image_bytes.as_ref(),
                 _ => None,
@@ -753,9 +753,9 @@ mod tests {
             if version == "2020" {
                 let format = crate::ImportFormat::Stream(skpwright::Release::R2020);
                 let mut response = crate::ViewWriter { bytes: Vec::new(), limit: crate::LIMIT as usize, exceeded: false };
-                assert!(crate::read_view(&mut response, &decoded, format, false).is_none());
+                assert!(crate::read_view(&mut response, &decoded, format, 2).is_none());
                 response.bytes.clear();
-                crate::read_view(&mut response, &decoded, format, true).unwrap();
+                crate::read_view(&mut response, &decoded, format, 3).unwrap();
                 let view: Value = serde_json::from_slice(&response.bytes).unwrap();
                 assert_eq!(view["format"], "archita-skp-view-v3");
                 let face = &view["meshes"][0][3][0];
@@ -769,6 +769,23 @@ mod tests {
                     (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
                         (pair[1].as_f64().unwrap() - v).abs() < 1e-8
                 }));
+
+                let texture = &mut decoded.geometry.iter_mut()
+                    .find(|run| run.def_index.is_none()).unwrap().mesh.faces[0].texture;
+                texture.as_mut().unwrap().front[2] = 1e-17;
+                response.bytes.clear();
+                crate::read_view(&mut response, &decoded, format, 4).unwrap();
+                let view: Value = serde_json::from_slice(&response.bytes).unwrap();
+                assert_eq!(view["format"], "archita-skp-view-v4");
+                assert!(view["meshes"][0][3][0][8][0].as_array().unwrap().iter().any(|pair| {
+                    (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
+                        (pair[1].as_f64().unwrap() - v).abs() < 1e-8
+                }));
+
+                decoded.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap()
+                    .mesh.faces[0].texture.as_mut().unwrap().front[2] = 1e-4;
+                response.bytes.clear();
+                assert!(crate::read_view(&mut response, &decoded, format, 4).is_none());
             }
         }
     }

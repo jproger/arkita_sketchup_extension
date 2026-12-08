@@ -134,6 +134,12 @@ pub struct UvXform {
 impl UvXform {
     /// UV of a world-space point in METRES (§4v formula).
     pub fn apply(&self, p_m: [f64; 3]) -> [f64; 2] {
+        let [u, v, q] = self.apply_homogeneous(p_m);
+        [u / q / self.w, v / q / self.h]
+    }
+
+    /// Homogeneous texture coordinates in inches, before division by Q.
+    pub fn apply_homogeneous(&self, p_m: [f64; 3]) -> [f64; 3] {
         let p = [
             p_m[0] / METERS_PER_INCH,
             p_m[1] / METERS_PER_INCH,
@@ -145,7 +151,7 @@ impl UvXform {
         let tu = xl * k[0] + yl * k[3] + k[6];
         let tv = xl * k[1] + yl * k[4] + k[7];
         let tw = xl * k[2] + yl * k[5] + k[8];
-        [tu / tw / self.w, tv / tw / self.h]
+        [tu, tv, tw]
     }
 }
 

@@ -22,6 +22,10 @@ encodées en base64, les dimensions en mètres et les paramètres de colorisatio
 Chaque face texturée peut ajouter un tableau de coordonnées UV par côté,
 dans l’ordre des sommets du contour puis des trous. Le convertisseur prend en
 charge les placements affines. Les commandes historiques restent en version 2.
+Un hôte qui prend en charge les contours plus détaillés peut demander
+`read-clipboard-v4` pour conserver jusqu’à 512 sommets par face, trous compris.
+La réponse `archita-skp-view-v4` garde la même structure de matériaux et de
+coordonnées UV que la version 3.
 
 ## English
 
@@ -44,6 +48,9 @@ The `archita-skp-view-v3` response adds base64 PNG or JPEG images, dimensions
 in metres, and colorization parameters to materials. Each textured face can
 include a UV array per side, ordered by the outer boundary and then its holes.
 The converter supports affine mappings. Existing commands retain version 2.
+Hosts that support more detailed boundaries can request `read-clipboard-v4`
+to retain up to 512 vertices per face, including holes. The
+`archita-skp-view-v4` response uses the same material and UV structure as v3.
 
 ## Licence / License
 

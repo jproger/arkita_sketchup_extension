@@ -113,16 +113,28 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
     let Some(Material::Textured { applied_size_in: Some(size), .. }) = material else {
         return out.write_all(b"null").ok();
     };
-    if let Some(texture) = &face.texture {
+    let projective = face.texture.as_ref().is_some_and(|texture| {
         let matrix = if side == Side::Front { &texture.front } else { &texture.back };
-        if matrix[2] != 0.0 || matrix[5] != 0.0 {
-            diagnostic!("Projective texture coordinates are not supported");
-            return None;
+        matrix[2] != 0.0 || matrix[5] != 0.0
+    });
+    let mapping = face.uv_xform(side, *size)?;
+    let corners = || std::iter::once(&face.outer).chain(&face.holes).flatten();
+    if projective {
+        // SketchUp can write rounding residue in projective coefficients of
+        // affine placements. Compare the divisor over the entire face.
+        let first = *vertices.get(*corners().next()? as usize)?;
+        let reference = mapping.apply_homogeneous(first)[2];
+        if !reference.is_finite() || reference == 0.0 { return None; }
+        for &vertex in corners() {
+            let q = mapping.apply_homogeneous(*vertices.get(vertex as usize)?)[2];
+            if !q.is_finite() || (q / reference - 1.0).abs() > 64.0 * f64::EPSILON {
+                diagnostic!("Projective texture coordinates are not supported");
+                return None;
+            }
         }
     }
-    let mapping = face.uv_xform(side, *size)?;
     out.write_all(b"[").ok()?;
-    for (index, &vertex) in std::iter::once(&face.outer).chain(&face.holes).flatten().enumerate() {
+    for (index, &vertex) in corners().enumerate() {
         let uv = mapping.apply(*vertices.get(vertex as usize)?);
         if !uv.iter().all(|coordinate| coordinate.is_finite()) { return None; }
         out.separate(index)?;
@@ -131,7 +143,8 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
     out.write_all(b"]").ok()
 }
 
-fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, textured_clipboard: bool) -> Option<()> {
+fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8) -> Option<()> {
+    let textured_clipboard = view_version >= 3;
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
         ImportFormat::Stream(release) => release.has_pids(),
@@ -154,7 +167,6 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, textured
     if !matches!(format, ImportFormat::Stream(Release::R2020)) {
         warnings.push("presentation");
     }
-    let view_version = if textured_clipboard { 3 } else { 2 };
     write!(out, "{{\"format\":\"archita-skp-view-v{view_version}\",\"sourceVersion\":{},\"unit\":{},\"activeTag\":{},\"materials\":[",
         JsonString(&model.version), model.units.length_unit, model.active_layer.map(|i| i as i64).unwrap_or(-1)).ok()?;
     for (index, material) in model.materials.iter().enumerate() {
@@ -302,7 +314,12 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, textured
         }
         out.write_all(b"],[").ok()?;
         for (index, face) in run.mesh.faces.iter().enumerate() {
-            if !(3..=128).contains(&face.outer.len()) || face.holes.iter().any(|ring| !(3..=128).contains(&ring.len())) {
+            let ring_limit = if view_version >= 4 { 512 } else { 128 };
+            let rings = || std::iter::once(&face.outer).chain(&face.holes);
+            let boundary_size = rings().try_fold(0_usize, |count, ring| count.checked_add(ring.len()));
+            if rings().any(|ring| !(3..=ring_limit).contains(&ring.len())) ||
+                (view_version >= 4 && boundary_size.is_none_or(|count| count > ring_limit))
+            {
                 diagnostic!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
                     face.holes.iter().map(Vec::len).max().unwrap_or(0));
                 return None;
@@ -380,9 +397,9 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, textured
     write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
 
-fn write_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> io::Result<()> {
+fn write_view(model: &Model, format: ImportFormat, view_version: u8) -> io::Result<()> {
     let mut view = ViewWriter { bytes: Vec::new(), limit: LIMIT as usize, exceeded: false };
-    if read_view(&mut view, model, format, textured_clipboard).is_none() {
+    if read_view(&mut view, model, format, view_version).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
             std::process::exit(VIEW_LIMIT_EXIT);
@@ -458,11 +475,15 @@ fn main() -> io::Result<()> {
     }
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
-    let textured_clipboard = operation == "read-clipboard-v3";
-    let clipboard_read = textured_clipboard || operation == "read-clipboard";
+    let view_version = match operation.as_str() {
+        "read-clipboard-v4" => 4,
+        "read-clipboard-v3" => 3,
+        _ => 2,
+    };
+    let clipboard_read = view_version >= 3 || operation == "read-clipboard";
     let limit = match operation.as_str() {
         "read" => IMPORT_FILE_LIMIT,
-        "read-clipboard" | "read-clipboard-v3" => IMPORT_FILE_LIMIT + 4,
+        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" => IMPORT_FILE_LIMIT + 4,
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
@@ -535,7 +556,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Zip, textured_clipboard);
+        return write_view(&model, ImportFormat::Zip, view_version);
     }
     let Ok(mut document) = texture_limited(|| StreamDocument::open(bytes)) else { std::process::exit(2) };
     let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
@@ -549,7 +570,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release), textured_clipboard);
+        return write_view(&model, ImportFormat::Stream(release), view_version);
     }
     if release != Release::R2020 {
         diagnostic!("Expected SKP 2020");
