@@ -1,4 +1,5 @@
-use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, Model, Release, Revision, StreamDocument, detect_container};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, MeshFace, Model, Release, Revision, Side, StreamDocument, detect_container};
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
@@ -69,7 +70,28 @@ fn report_diagnostic(message: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "arkita-diagnostic-v1 {}", line.0);
 }
 
-fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
+fn face_texture_coordinates(face: &MeshFace, side: Side, material: &Material,
+                            vertices: &[[f64; 3]]) -> Option<Option<Vec<[f64; 2]>>> {
+    let Material::Textured { applied_size_in: Some(size), .. } = material else {
+        return Some(None);
+    };
+    if let Some(texture) = &face.texture {
+        let matrix = if side == Side::Front { &texture.front } else { &texture.back };
+        if matrix[2] != 0.0 || matrix[5] != 0.0 {
+            diagnostic!("Projective texture coordinates are not supported");
+            return None;
+        }
+    }
+    let mapping = face.uv_xform(side, *size)?;
+    let coordinates = std::iter::once(&face.outer).chain(&face.holes).flatten()
+        .map(|&vertex| {
+            let uv = mapping.apply(*vertices.get(vertex as usize)?);
+            uv.iter().all(|coordinate| coordinate.is_finite()).then_some(uv)
+        }).collect::<Option<Vec<_>>>()?;
+    Some(Some(coordinates))
+}
+
+fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> Option<String> {
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
         ImportFormat::Stream(release) => release.has_pids(),
@@ -94,11 +116,45 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
     }
     let mut materials = Vec::new();
     for material in &model.materials {
-        let Material::Solid { name, rgba, opacity, .. } = material else { diagnostic!("Textured material"); return None };
-        if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
-        let color = [rgba[0], rgba[1], rgba[2], 255];
-        materials.push(if *opacity == 1.0 { format!("[{},{color:?}]", quote(name)) }
-            else { format!("[{},{color:?},{opacity}]", quote(name)) });
+        match material {
+            Material::Solid { name, rgba, opacity, .. } => {
+                if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
+                let color = [rgba[0], rgba[1], rgba[2], 255];
+                materials.push(if *opacity == 1.0 { format!("[{},{color:?}]", quote(name)) }
+                    else { format!("[{},{color:?},{opacity}]", quote(name)) });
+            }
+            Material::Textured { name, applied_size_in: Some((width, height)), image_bytes: Some(image),
+                avg_rgba, texture_avg_rgba, colorized, colorize_type, opacity, .. } if textured_clipboard => {
+                let mime = if image.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+                    else if image.starts_with(b"\xff\xd8\xff") { "image/jpeg" }
+                    else { diagnostic!("Unsupported texture image format"); return None; };
+                let (width, height) = (width * 0.0254, height * 0.0254);
+                if !(1e-6..=1e6).contains(&width) || !(1e-6..=1e6).contains(&height)
+                    || !(0.0..=1.0).contains(opacity) || image.len() > LIMIT as usize
+                {
+                    diagnostic!("Invalid texture dimensions, opacity or size");
+                    return None;
+                }
+                let rgba = avg_rgba.unwrap_or([255; 4]);
+                let color = [rgba[0], rgba[1], rgba[2], 255];
+                let texture = serde_json::json!({
+                    "mediaType": mime,
+                    "image": STANDARD.encode(image),
+                    "width": width,
+                    "height": height,
+                    "colorization": colorized.then_some(serde_json::json!({
+                        "type": colorize_type,
+                        "target": avg_rgba,
+                        "source": texture_avg_rgba,
+                    })),
+                });
+                materials.push(format!("[{},{color:?},{opacity},{texture}]", quote(name)));
+            }
+            Material::Textured { .. } => {
+                diagnostic!("{}", if textured_clipboard { "Texture image or dimensions missing" } else { "Textured material" });
+                return None;
+            }
+        }
     }
     let material = |slot: Option<u16>| -> Option<i64> {
         match slot {
@@ -209,15 +265,27 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
         }).collect::<Option<_>>()?;
         let mut faces = Vec::new();
         for face in &run.mesh.faces {
-            // This bridge has already refused textured materials. UV data on solid faces has no visible effect.
             if !(3..=128).contains(&face.outer.len()) || face.holes.iter().any(|ring| !(3..=128).contains(&ring.len())) {
                 diagnostic!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
                     face.holes.iter().map(Vec::len).max().unwrap_or(0));
                 return None;
             }
-            faces.push(format!("[{:?},{},{},{},{},{},{},{:?}]", face.outer,
-                material(face.front_material)?, material(face.back_material)?, face.hidden,
-                face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes));
+            let front = material(face.front_material)?;
+            let back = material(face.back_material)?;
+            let mut row = format!("[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
+                face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes);
+            if textured_clipboard {
+                let coordinates = |index: i64, side| {
+                    if index < 0 { return Some(None); }
+                    face_texture_coordinates(face, side, &model.materials[index as usize], &run.mesh.vertices)
+                };
+                let mapping = [coordinates(front, Side::Front)?, coordinates(back, Side::Back)?];
+                if mapping.iter().any(Option::is_some) {
+                    write!(row, ",{}", serde_json::to_string(&mapping).ok()?).ok()?;
+                }
+            }
+            row.push(']');
+            faces.push(row);
             advance();
         }
         let points: Vec<_> = run.guide_points.iter().map(|point| {
@@ -247,17 +315,18 @@ fn read_view(model: &Model, format: ImportFormat) -> Option<String> {
         advance();
     }
     if !parent_by_slot.is_empty() { return None; }
-    let placement_export = matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
+    let placement_export = !textured_clipboard && matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
+    let view_version = if textured_clipboard { 3 } else { 2 };
     Some(format!(
-        "{{\"format\":\"archita-skp-view-v2\",\"sourceVersion\":{},\"placementExport\":{},\"warnings\":{warnings:?},\"unit\":{},\"activeTag\":{},\"materials\":[{}],\"tags\":[{}],\"definitions\":[{}],\"meshes\":[{}],\"instances\":[{}],\"guides\":[{}]}}",
+        "{{\"format\":\"archita-skp-view-v{view_version}\",\"sourceVersion\":{},\"placementExport\":{},\"warnings\":{warnings:?},\"unit\":{},\"activeTag\":{},\"materials\":[{}],\"tags\":[{}],\"definitions\":[{}],\"meshes\":[{}],\"instances\":[{}],\"guides\":[{}]}}",
         quote(&model.version), placement_export,
         model.units.length_unit, model.active_layer.map(|i| i as i64).unwrap_or(-1),
         materials.join(","), tags.join(","), definitions.join(","), meshes.join(","), instances.join(","), guides.join(",")
     ))
 }
 
-fn write_view(model: &Model, format: ImportFormat) -> io::Result<()> {
-    let Some(view) = read_view(model, format) else { std::process::exit(3) };
+fn write_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> io::Result<()> {
+    let Some(view) = read_view(model, format, textured_clipboard) else { std::process::exit(3) };
     if view.len() as u64 > LIMIT { std::process::exit(VIEW_LIMIT_EXIT); }
     report_progress("write", None);
     io::stdout().lock().write_all(view.as_bytes())
@@ -315,10 +384,11 @@ fn main() -> io::Result<()> {
     }
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
-    let clipboard_read = operation == "read-clipboard";
+    let textured_clipboard = operation == "read-clipboard-v3";
+    let clipboard_read = textured_clipboard || operation == "read-clipboard";
     let limit = match operation.as_str() {
         "read" => IMPORT_FILE_LIMIT,
-        "read-clipboard" => IMPORT_FILE_LIMIT + 4,
+        "read-clipboard" | "read-clipboard-v3" => IMPORT_FILE_LIMIT + 4,
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
@@ -395,7 +465,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Zip);
+        return write_view(&model, ImportFormat::Zip, textured_clipboard);
     }
     let Ok(mut document) = StreamDocument::open(bytes) else { std::process::exit(2) };
     let Ok(model) = document.model() else { std::process::exit(2) };
@@ -409,7 +479,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release));
+        return write_view(&model, ImportFormat::Stream(release), textured_clipboard);
     }
     if release != Release::R2020 {
         diagnostic!("Expected SKP 2020");

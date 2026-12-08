@@ -16,6 +16,13 @@ Avec Rust 1.100.0 et les outils de compilation Visual C++ x64 disponibles dans l
 
 L’import et l’export ne couvrent pas tous les éléments d’un fichier SketchUp. Conserver le fichier d’origine pour les échanges.
 
+Pour le collage de matériaux texturés, l’hôte peut demander `read-clipboard-v3`.
+La réponse `archita-skp-view-v3` ajoute aux matériaux les images PNG ou JPEG
+encodées en base64, les dimensions en mètres et les paramètres de colorisation.
+Chaque face texturée peut ajouter un tableau de coordonnées UV par côté,
+dans l’ordre des sommets du contour puis des trous. Le convertisseur prend en
+charge les placements affines. Les commandes historiques restent en version 2.
+
 ## English
 
 This Windows x64 extension lets Arkita import SketchUp `.skp` models and export copies in SketchUp 2017, 2019, 2020 and modern formats. It runs in a separate process. SketchUp is a trademark of Trimble Inc.
@@ -31,6 +38,12 @@ With Rust 1.100.0 and the x64 Visual C++ build tools available in your terminal,
 3. In the **Drawing** menu, the SketchUp filter appears in **Open** and **Import**. **Export** lists the SketchUp formats declared by the extension. Arkita versions that implement the format declaration protocol read the descriptor. On those versions, the converter also handles pasting from SketchUp and copying to SketchUp.
 
 Some SketchUp features are outside the import and export coverage. Keep the original file when exchanging models.
+
+For textured clipboard data, the host can request `read-clipboard-v3`.
+The `archita-skp-view-v3` response adds base64 PNG or JPEG images, dimensions
+in metres, and colorization parameters to materials. Each textured face can
+include a UV array per side, ordered by the outer boundary and then its holes.
+The converter supports affine mappings. Existing commands retain version 2.
 
 ## Licence / License
 

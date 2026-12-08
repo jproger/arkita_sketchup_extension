@@ -2,7 +2,7 @@
   "kind": "arkita-extension",
   "schemaVersion": 1,
   "name": "SketchUp Compatibility",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Import SketchUp models and export compatible SketchUp files from Arkita.",
   "icon": "assets/sketchup-icon.webp",
   "preview": "assets/sketchup-preview.webp",

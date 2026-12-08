@@ -723,6 +723,24 @@ mod tests {
                 face.texture
             );
             assert!((v + 1. / 3.).abs() < 1e-8, "{version} V: {v}");
+            if version == "2020" {
+                let format = crate::ImportFormat::Stream(skpwright::Release::R2020);
+                assert!(crate::read_view(&decoded, format, false).is_none());
+                let response = crate::read_view(&decoded, format, true).unwrap();
+                let view: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(view["format"], "archita-skp-view-v3");
+                let face = &view["meshes"][0][3][0];
+                let material = &view["materials"][face[1].as_u64().unwrap() as usize];
+                assert_eq!(material[3]["mediaType"], "image/png");
+                assert_eq!(material[3]["image"], png);
+                assert!(face[8][1].is_null());
+                let coordinates = face[8][0].as_array().unwrap();
+                assert_eq!(coordinates.len(), 3);
+                assert!(coordinates.iter().any(|pair| {
+                    (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
+                        (pair[1].as_f64().unwrap() - v).abs() < 1e-8
+                }));
+            }
         }
     }
 }
