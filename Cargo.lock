@@ -108,8 +108,6 @@ dependencies = [
 [[package]]
 name = "skpwright"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7bc4bf681b4039e70134a32ba837ed7a67f315b1ad4d3b6715c82f822ecdfbc"
 dependencies = [
  "miniz_oxide",
 ]

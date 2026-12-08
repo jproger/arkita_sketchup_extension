@@ -1,5 +1,5 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, MeshFace, Model, Release, Revision, Side, StreamDocument, detect_container};
+use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, MeshFace, Model, Release, Revision, Side, StreamDocument, detect_container, texture_budget};
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
@@ -18,18 +18,56 @@ const IMPORT_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
 
-fn quote(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c <= '\u{1f}' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
+struct JsonString<'a>(&'a str);
+
+impl fmt::Display for JsonString<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_char('"')?;
+        for ch in self.0.chars() {
+            match ch {
+                '"' => out.write_str("\\\"")?,
+                '\\' => out.write_str("\\\\")?,
+                c if c <= '\u{1f}' => write!(out, "\\u{:04x}", c as u32)?,
+                c => out.write_char(c)?,
+            }
         }
+        out.write_char('"')
     }
-    out.push('"');
-    out
+}
+
+struct ViewWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for ViewWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit - self.bytes.len();
+        if data.len() > remaining {
+            self.exceeded = true;
+            return Err(io::Error::other("converted view exceeds the output budget"));
+        }
+        let length = self.bytes.len() + data.len();
+        if length > self.bytes.capacity() {
+            let capacity = length.max(self.bytes.capacity().saturating_mul(2)).max(4096);
+            self.bytes.try_reserve_exact(capacity.min(self.limit) - self.bytes.len())
+                .map_err(io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ViewWriter {
+    fn separate(&mut self, index: usize) -> Option<()> {
+        if index != 0 { self.write_all(b",").ok()?; }
+        Some(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -70,10 +108,10 @@ fn report_diagnostic(message: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "arkita-diagnostic-v1 {}", line.0);
 }
 
-fn face_texture_coordinates(face: &MeshFace, side: Side, material: &Material,
-                            vertices: &[[f64; 3]]) -> Option<Option<Vec<[f64; 2]>>> {
-    let Material::Textured { applied_size_in: Some(size), .. } = material else {
-        return Some(None);
+fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, material: Option<&Material>,
+                          vertices: &[[f64; 3]]) -> Option<()> {
+    let Some(Material::Textured { applied_size_in: Some(size), .. }) = material else {
+        return out.write_all(b"null").ok();
     };
     if let Some(texture) = &face.texture {
         let matrix = if side == Side::Front { &texture.front } else { &texture.back };
@@ -83,15 +121,17 @@ fn face_texture_coordinates(face: &MeshFace, side: Side, material: &Material,
         }
     }
     let mapping = face.uv_xform(side, *size)?;
-    let coordinates = std::iter::once(&face.outer).chain(&face.holes).flatten()
-        .map(|&vertex| {
-            let uv = mapping.apply(*vertices.get(vertex as usize)?);
-            uv.iter().all(|coordinate| coordinate.is_finite()).then_some(uv)
-        }).collect::<Option<Vec<_>>>()?;
-    Some(Some(coordinates))
+    out.write_all(b"[").ok()?;
+    for (index, &vertex) in std::iter::once(&face.outer).chain(&face.holes).flatten().enumerate() {
+        let uv = mapping.apply(*vertices.get(vertex as usize)?);
+        if !uv.iter().all(|coordinate| coordinate.is_finite()) { return None; }
+        out.separate(index)?;
+        write!(out, "{uv:?}").ok()?;
+    }
+    out.write_all(b"]").ok()
 }
 
-fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> Option<String> {
+fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, textured_clipboard: bool) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
         ImportFormat::Stream(release) => release.has_pids(),
@@ -114,14 +154,18 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
     if !matches!(format, ImportFormat::Stream(Release::R2020)) {
         warnings.push("presentation");
     }
-    let mut materials = Vec::new();
-    for material in &model.materials {
+    let view_version = if textured_clipboard { 3 } else { 2 };
+    write!(out, "{{\"format\":\"archita-skp-view-v{view_version}\",\"sourceVersion\":{},\"unit\":{},\"activeTag\":{},\"materials\":[",
+        JsonString(&model.version), model.units.length_unit, model.active_layer.map(|i| i as i64).unwrap_or(-1)).ok()?;
+    for (index, material) in model.materials.iter().enumerate() {
+        out.separate(index)?;
         match material {
             Material::Solid { name, rgba, opacity, .. } => {
                 if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
                 let color = [rgba[0], rgba[1], rgba[2], 255];
-                materials.push(if *opacity == 1.0 { format!("[{},{color:?}]", quote(name)) }
-                    else { format!("[{},{color:?},{opacity}]", quote(name)) });
+                write!(out, "[{},{color:?}", JsonString(name)).ok()?;
+                if *opacity != 1.0 { write!(out, ",{opacity}").ok()?; }
+                out.write_all(b"]").ok()?;
             }
             Material::Textured { name, applied_size_in: Some((width, height)), image_bytes: Some(image),
                 avg_rgba, texture_avg_rgba, colorized, colorize_type, opacity, .. } if textured_clipboard => {
@@ -130,25 +174,26 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
                     else { diagnostic!("Unsupported texture image format"); return None; };
                 let (width, height) = (width * 0.0254, height * 0.0254);
                 if !(1e-6..=1e6).contains(&width) || !(1e-6..=1e6).contains(&height)
-                    || !(0.0..=1.0).contains(opacity) || image.len() > LIMIT as usize
+                    || !(0.0..=1.0).contains(opacity) || image.len() > texture_budget::MAX_IMAGE_BYTES
                 {
                     diagnostic!("Invalid texture dimensions, opacity or size");
                     return None;
                 }
                 let rgba = avg_rgba.unwrap_or([255; 4]);
                 let color = [rgba[0], rgba[1], rgba[2], 255];
-                let texture = serde_json::json!({
-                    "mediaType": mime,
-                    "image": STANDARD.encode(image),
-                    "width": width,
-                    "height": height,
-                    "colorization": colorized.then_some(serde_json::json!({
-                        "type": colorize_type,
-                        "target": avg_rgba,
-                        "source": texture_avg_rgba,
-                    })),
-                });
-                materials.push(format!("[{},{color:?},{opacity},{texture}]", quote(name)));
+                write!(out, "[{},{color:?},{opacity},{{\"mediaType\":\"{mime}\",\"image\":\"", JsonString(name)).ok()?;
+                let mut encoded = EncoderWriter::new(&mut *out, &STANDARD);
+                let result = encoded.write_all(image).and_then(|_| encoded.finish().map(|_| ()));
+                drop(encoded);
+                result.ok()?;
+                write!(out, "\",\"width\":{width},\"height\":{height},\"colorization\":").ok()?;
+                let colorization = colorized.then(|| serde_json::json!({
+                    "type": colorize_type,
+                    "target": avg_rgba,
+                    "source": texture_avg_rgba,
+                }));
+                serde_json::to_writer(&mut *out, &colorization).ok()?;
+                out.write_all(b"}]").ok()?;
             }
             Material::Textured { .. } => {
                 diagnostic!("{}", if textured_clipboard { "Texture image or dimensions missing" } else { "Textured material" });
@@ -166,32 +211,36 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
         if slot == 0 { return Some(-1); }
         model.layer_links.iter().find(|(key, _)| *key == slot).map(|(_, i)| *i as i64)
     };
-    let tags: Vec<_> = model.layers.iter()
-        .map(|item| format!("[{},{},{:?}]", quote(&item.name), item.visible, item.rgba))
-        .collect();
-    let definitions: Vec<_> = model.definitions.iter().map(|item| {
+    out.write_all(b"],\"tags\":[").ok()?;
+    for (index, item) in model.layers.iter().enumerate() {
+        out.separate(index)?;
+        write!(out, "[{},{},{:?}]", JsonString(&item.name), item.visible, item.rgba).ok()?;
+    }
+    out.write_all(b"],\"definitions\":[").ok()?;
+    for (index, item) in model.definitions.iter().enumerate() {
+        out.separate(index)?;
         let group = match item.kind {
             DefinitionKind::Component => false,
             DefinitionKind::Group => true,
             DefinitionKind::Image => return None,
         };
-        Some(format!("[{},{},{}]", quote(&item.name), quote(&item.description), group))
-    }).collect::<Option<_>>()?;
+        write!(out, "[{},{},{}]", JsonString(&item.name), JsonString(&item.description), group).ok()?;
+    }
     let definition = |reference: usize| -> Option<usize> {
         model.definition_links.iter().find(|(key, _)| *key as usize == reference).map(|(_, index)| *index)
     };
-    let guides: Vec<_> = model.guides.iter().map(|guide| {
-        if guide.bounds != [-1e30, 1e30] || guide.stipple != 0xffff {
-            return None;
-        }
+    out.write_all(b"],\"guides\":[").ok()?;
+    for (index, guide) in model.guides.iter().enumerate() {
+        if guide.bounds != [-1e30, 1e30] || guide.stipple != 0xffff { return None; }
         let owner = match guide.def_index {
             Some(reference) => definition(reference)? as i64,
             None => -1,
         };
-        Some(format!("[{owner},{:?},{:?},{},{},{},{},{}]", guide.point_m, guide.direction,
-            guide.hidden, tag(guide.layer)?, material(guide.material)?, guide.casts_shadows, guide.receives_shadows))
-    }).collect::<Option<_>>()?;
-    let mut meshes = Vec::new();
+        out.separate(index)?;
+        write!(out, "[{owner},{:?},{:?},{},{},{},{},{}]", guide.point_m, guide.direction,
+            guide.hidden, tag(guide.layer)?, material(guide.material)?, guide.casts_shadows, guide.receives_shadows).ok()?;
+    }
+    out.write_all(b"],\"meshes\":[").ok()?;
     let mut parent_by_slot = std::collections::HashMap::new();
     // ZIP placements have persistent IDs but no CArchive object slots.
     let placement_key = |slot: Option<usize>, pid: u32| -> Option<usize> {
@@ -210,7 +259,7 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
         }
     };
     let mut root_count = 0;
-    for run in &model.geometry {
+    for (run_index, run) in model.geometry.iter().enumerate() {
         let owner = match run.def_index {
             Some(reference) => definition(reference)? as i64,
             None => -1,
@@ -228,9 +277,11 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
         for child in &run.placed {
             if parent_by_slot.insert(placement_key(child.slot, child.pid)?, owner).is_some() { return None; }
         }
-        let mut edges = Vec::new();
+        out.separate(run_index)?;
+        write!(out, "[{owner},{:?},[", run.mesh.vertices).ok()?;
+        if run.curves.len() > run.mesh.edges.len() { return None; }
         let mut members = vec![0; run.curves.len()];
-        for edge in &run.mesh.edges {
+        for (index, edge) in run.mesh.edges.iter().enumerate() {
             if material(edge.material)? != -1 {
                 if !warnings.contains(&"edgeColors") {
                     warnings.push("edgeColors");
@@ -243,28 +294,14 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
                 }
                 None => -1,
             };
-            edges.push(format!("[{},{},{},{},{},{},{},{},{}]",
+            out.separate(index)?;
+            write!(out, "[{},{},{},{},{},{},{},{},{}]",
                 edge.v0, edge.v1, edge.hidden, edge.casts_shadows, edge.receives_shadows,
-                tag(edge.layer)?, edge.soft, edge.smooth, curve_index));
+                tag(edge.layer)?, edge.soft, edge.smooth, curve_index).ok()?;
             advance();
         }
-        let curves: Vec<_> = run.curves.iter().zip(members).map(|(curve, actual)| {
-            if actual == 0 || actual != curve.members {
-                return None;
-            }
-            let Some(arc) = &curve.arc else { return Some("null".to_owned()); };
-            let sweep = arc.end_rad - arc.start_rad;
-            if !arc.radius_m.is_finite() || arc.radius_m <= 0.0 || !sweep.is_finite()
-                || sweep == 0.0 || sweep.abs() > std::f64::consts::TAU + 1e-12
-            {
-                return None;
-            }
-            let x_axis = arc.x_axis_m.map(|coordinate| coordinate / arc.radius_m);
-            Some(format!("[{:?},{:?},{x_axis:?},{},{},{sweep}]",
-                arc.center_m, arc.normal, arc.radius_m, arc.start_rad))
-        }).collect::<Option<_>>()?;
-        let mut faces = Vec::new();
-        for face in &run.mesh.faces {
+        out.write_all(b"],[").ok()?;
+        for (index, face) in run.mesh.faces.iter().enumerate() {
             if !(3..=128).contains(&face.outer.len()) || face.holes.iter().any(|ring| !(3..=128).contains(&ring.len())) {
                 diagnostic!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
                     face.holes.iter().map(Vec::len).max().unwrap_or(0));
@@ -272,32 +309,55 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
             }
             let front = material(face.front_material)?;
             let back = material(face.back_material)?;
-            let mut row = format!("[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
-                face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes);
+            out.separate(index)?;
+            write!(out, "[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
+                face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes).ok()?;
             if textured_clipboard {
-                let coordinates = |index: i64, side| {
-                    if index < 0 { return Some(None); }
-                    face_texture_coordinates(face, side, &model.materials[index as usize], &run.mesh.vertices)
-                };
-                let mapping = [coordinates(front, Side::Front)?, coordinates(back, Side::Back)?];
-                if mapping.iter().any(Option::is_some) {
-                    write!(row, ",{}", serde_json::to_string(&mapping).ok()?).ok()?;
+                let material_at = |index: i64| model.materials.get(index as usize);
+                let front_material = material_at(front);
+                let back_material = material_at(back);
+                if [front_material, back_material].iter().any(|material|
+                    matches!(material, Some(Material::Textured { applied_size_in: Some(_), .. })))
+                {
+                    out.write_all(b",[").ok()?;
+                    write_face_coordinates(out, face, Side::Front, front_material, &run.mesh.vertices)?;
+                    out.write_all(b",").ok()?;
+                    write_face_coordinates(out, face, Side::Back, back_material, &run.mesh.vertices)?;
+                    out.write_all(b"]").ok()?;
                 }
             }
-            row.push(']');
-            faces.push(row);
+            out.write_all(b"]").ok()?;
             advance();
         }
-        let points: Vec<_> = run.guide_points.iter().map(|point| {
-            Some(format!("[{:?},{:?},{},{},{},{},{},{}]", point.point_m, point.anchor_m, point.flag,
-                point.hidden, tag(point.layer)?, material(point.material)?, point.casts_shadows, point.receives_shadows))
-        }).collect::<Option<_>>()?;
-        meshes.push(format!("[{owner},{:?},[{}],[{}],[{}],[{}]]",
-            run.mesh.vertices, edges.join(","), faces.join(","), curves.join(","), points.join(",")));
+        out.write_all(b"],[").ok()?;
+        for (index, (curve, actual)) in run.curves.iter().zip(members).enumerate() {
+            if actual == 0 || actual != curve.members { return None; }
+            out.separate(index)?;
+            let Some(arc) = &curve.arc else {
+                out.write_all(b"null").ok()?;
+                continue;
+            };
+            let sweep = arc.end_rad - arc.start_rad;
+            if !arc.radius_m.is_finite() || arc.radius_m <= 0.0 || !sweep.is_finite()
+                || sweep == 0.0 || sweep.abs() > std::f64::consts::TAU + 1e-12
+            {
+                return None;
+            }
+            let x_axis = arc.x_axis_m.map(|coordinate| coordinate / arc.radius_m);
+            write!(out, "[{:?},{:?},{x_axis:?},{},{},{sweep}]",
+                arc.center_m, arc.normal, arc.radius_m, arc.start_rad).ok()?;
+        }
+        out.write_all(b"],[").ok()?;
+        for (index, point) in run.guide_points.iter().enumerate() {
+            out.separate(index)?;
+            write!(out, "[{:?},{:?},{},{},{},{},{},{}]", point.point_m, point.anchor_m, point.flag,
+                point.hidden, tag(point.layer)?, material(point.material)?, point.casts_shadows, point.receives_shadows).ok()?;
+        }
+        out.write_all(b"]]").ok()?;
         advance();
     }
     if root_count != 1 { diagnostic!("Expected one root entity list, got {root_count}"); return None; }
-    let mut instances = Vec::new();
+    out.write_all(b"],\"instances\":[").ok()?;
     for (index, item) in model.instances.iter().enumerate() {
         let owner = parent_by_slot.remove(&placement_key(item.slot, item.pid)?).unwrap_or(-1);
         let t = item.transform;
@@ -308,28 +368,36 @@ fn read_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> O
                        else { item.translation_m };
         let transform = [t[0], t[3], t[6], 0.0, t[1], t[4], t[7], 0.0, t[2], t[5], t[8],
             0.0, position[0], position[1], position[2], 1.0];
-        instances.push(format!("[{owner},{},{},{},{},{transform:?},{},{},{},{},{},{}]",
-            definition(item.defref as usize)?, pid, quote(item.name.as_deref()?),
+        out.separate(index)?;
+        write!(out, "[{owner},{},{},{},{},{transform:?},{},{},{},{},{},{}]",
+            definition(item.defref as usize)?, pid, JsonString(item.name.as_deref()?),
             item.is_group?, material(item.material)?, tag(item.layer?)?, item.hidden?, item.locked?,
-            item.casts_shadows?, item.receives_shadows?));
+            item.casts_shadows?, item.receives_shadows?).ok()?;
         advance();
     }
     if !parent_by_slot.is_empty() { return None; }
     let placement_export = !textured_clipboard && matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
-    let view_version = if textured_clipboard { 3 } else { 2 };
-    Some(format!(
-        "{{\"format\":\"archita-skp-view-v{view_version}\",\"sourceVersion\":{},\"placementExport\":{},\"warnings\":{warnings:?},\"unit\":{},\"activeTag\":{},\"materials\":[{}],\"tags\":[{}],\"definitions\":[{}],\"meshes\":[{}],\"instances\":[{}],\"guides\":[{}]}}",
-        quote(&model.version), placement_export,
-        model.units.length_unit, model.active_layer.map(|i| i as i64).unwrap_or(-1),
-        materials.join(","), tags.join(","), definitions.join(","), meshes.join(","), instances.join(","), guides.join(",")
-    ))
+    write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
 
 fn write_view(model: &Model, format: ImportFormat, textured_clipboard: bool) -> io::Result<()> {
-    let Some(view) = read_view(model, format, textured_clipboard) else { std::process::exit(3) };
-    if view.len() as u64 > LIMIT { std::process::exit(VIEW_LIMIT_EXIT); }
+    let mut view = ViewWriter { bytes: Vec::new(), limit: LIMIT as usize, exceeded: false };
+    if read_view(&mut view, model, format, textured_clipboard).is_none() {
+        if view.exceeded {
+            diagnostic!("Converted view exceeds the output budget");
+            std::process::exit(VIEW_LIMIT_EXIT);
+        }
+        std::process::exit(3);
+    }
     report_progress("write", None);
-    io::stdout().lock().write_all(view.as_bytes())
+    io::stdout().lock().write_all(&view.bytes)
+}
+
+fn texture_limited<T>(read: impl FnOnce() -> T) -> T {
+    texture_budget::limited(read).unwrap_or_else(|error| {
+        diagnostic!("{error}");
+        std::process::exit(VIEW_LIMIT_EXIT);
+    })
 }
 
 fn clipboard_preamble(file: &[u8]) -> Option<&[u8]> {
@@ -376,6 +444,12 @@ fn clipboard_stream_model(file: &[u8]) -> Option<Cow<'_, [u8]>> {
     Some(Cow::Owned(normalized))
 }
 
+fn export_failure(error: String) -> ! {
+    diagnostic!("{error}");
+    let status = if error.contains(skpwright::output_budget::LIMIT_MESSAGE) { SIZE_LIMIT_EXIT } else { 3 };
+    std::process::exit(status)
+}
+
 fn main() -> io::Result<()> {
     #[cfg(windows)]
     if let Err(error) = process_budget::apply() {
@@ -399,11 +473,8 @@ fn main() -> io::Result<()> {
     report_progress("convert", None);
     if operation == "write-clipboard" {
         if arguments.next().is_some() { std::process::exit(3); }
-        let file = export::write_model(&bytes, "2020").unwrap_or_else(|error| {
-            diagnostic!("{error}");
-            std::process::exit(3)
-        });
-        if file.len() as u64 + 4 > LIMIT { std::process::exit(SIZE_LIMIT_EXIT); }
+        let file = export::write_model(&bytes, "2020", LIMIT as usize - 4)
+            .unwrap_or_else(|error| export_failure(error));
         let Some(preamble) = clipboard_preamble(&file) else { std::process::exit(3); };
         report_progress("write", None);
         let mut output = io::stdout().lock();
@@ -426,13 +497,12 @@ fn main() -> io::Result<()> {
     let operation = if clipboard_read { "read" } else { operation.as_str() };
     if operation == "write-model" {
         if let Some(version) = arguments.next().filter(|_| arguments.next().is_none()) {
-            match export::write_model(bytes, &version) {
-                Ok(file) if file.len() as u64 <= LIMIT => {
+            match export::write_model(bytes, &version, LIMIT as usize) {
+                Ok(file) => {
                     report_progress("write", None);
                     return io::stdout().lock().write_all(&file);
                 },
-                Err(error) => diagnostic!("{error}"),
-                _ => diagnostic!("SKP exceeds export size limit"),
+                Err(error) => export_failure(error),
             }
         }
         std::process::exit(3);
@@ -449,6 +519,7 @@ fn main() -> io::Result<()> {
                 std::process::exit(VIEW_LIMIT_EXIT);
             },
         }
+        let Ok(model) = texture_limited(|| Model::parse(bytes)) else { std::process::exit(2) };
         let Ok(document) = Document::open(bytes) else { std::process::exit(2) };
         if !document.revision().is_some_and(|revision| revision.number() <= Revision::NEWEST.number()) {
             diagnostic!("Unsupported ZIP model revision");
@@ -458,7 +529,6 @@ fn main() -> io::Result<()> {
             diagnostic!("Archive grammar check failed: {error}");
             std::process::exit(3);
         }
-        let Ok(model) = document.model() else { std::process::exit(2) };
         if let Some(diagnostic) = model.diagnostics.iter().find(|diagnostic| {
             diagnostic.is_desync() || matches!(diagnostic, Diagnostic::NewerRevision { .. })
         }) {
@@ -467,9 +537,9 @@ fn main() -> io::Result<()> {
         }
         return write_view(&model, ImportFormat::Zip, textured_clipboard);
     }
-    let Ok(mut document) = StreamDocument::open(bytes) else { std::process::exit(2) };
-    let Ok(model) = document.model() else { std::process::exit(2) };
-    if let Err(error) = document.verify() {
+    let Ok(mut document) = texture_limited(|| StreamDocument::open(bytes)) else { std::process::exit(2) };
+    let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
+    if let Err(error) = texture_limited(|| document.verify()) {
         diagnostic!("File grammar check failed: {error}");
         std::process::exit(3);
     }
@@ -552,7 +622,7 @@ fn main() -> io::Result<()> {
             std::process::exit(3);
         }
     }
-    if document.verify().is_err() { std::process::exit(3); }
+    if texture_limited(|| document.verify()).is_err() { std::process::exit(3); }
     let output = document.write();
     if output.len() != bytes.len() || bytes.iter().zip(&output).enumerate().any(|(i, (a, b))| {
         a != b && coordinates.range(..=i).next_back().is_none_or(|offset| i - offset >= 8)
@@ -566,7 +636,18 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod clipboard_tests {
-    use super::{CLIPBOARD_TRANSFORM_TAG, clipboard_stream_model};
+    use super::{CLIPBOARD_TRANSFORM_TAG, ViewWriter, clipboard_stream_model};
+    use std::io::Write;
+
+    #[test]
+    fn rejects_output_before_growing_the_buffer() {
+        let mut output = ViewWriter { bytes: Vec::new(), limit: 6, exceeded: false };
+        output.write_all(b"1234").unwrap();
+        assert!(output.write_all(b"567").is_err());
+        assert!(output.exceeded);
+        assert!(output.bytes.capacity() <= 6);
+        assert_eq!(output.bytes, b"1234");
+    }
 
     #[test]
     fn normalizes_a_clipboard_transform_without_changing_its_coefficients() {

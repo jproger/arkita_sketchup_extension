@@ -103,3 +103,15 @@ They start with `arkita-diagnostic-v1`, have a bounded length, and escape contro
 Sous Windows, le connecteur applique au démarrage un plafond de 512 Mio de mémoire engagée et de 60 secondes de temps CPU en mode utilisateur. Il s’arrête si Windows refuse ces limites. Avant l’ouverture d’un fichier SketchUp au format ZIP, il vérifie un maximum de 4 096 entrées, 64 Mio par entrée et 128 Mio décompressés au total. Les données compressées conservées sont limitées à 32 Mio.
 
 On Windows, the bridge applies a 512 MiB committed-memory limit and a 60-second user-mode CPU limit at startup. It exits if Windows cannot apply the limits. Before opening a ZIP-based SketchUp file, the bridge checks a maximum of 4,096 entries, 64 MiB per entry, and 128 MiB of total expanded data. Retained compressed data is limited to 32 MiB.
+
+Le parseur SketchUp 0.6.0 est inclus avec sa licence GPL. L’adaptation locale
+plafonne les images à 2 Mio chacune et à 8 Mio par passe de lecture, avant de
+copier ou de décompresser leurs octets. Les références à une même image de
+matériau partagent le tampon. Les vues JSON et les exports SKP sont plafonnés
+à 16 Mio pendant l’écriture, en comptant l’en-tête du presse-papiers.
+
+The GPL-licensed SketchUp parser is vendored at version 0.6.0. The local patch
+caps images at 2 MiB each and 8 MiB per parser pass before copying or
+decompressing their bytes. References to the same material image share a
+buffer. Converted JSON views and SKP exports are limited to 16 MiB during
+serialization, including the clipboard header.
