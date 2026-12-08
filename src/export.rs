@@ -753,9 +753,32 @@ mod tests {
             if version == "2020" {
                 let format = crate::ImportFormat::Stream(skpwright::Release::R2020);
                 let mut response = crate::ViewWriter { bytes: Vec::new(), limit: crate::LIMIT as usize, exceeded: false };
-                assert!(crate::read_view(&mut response, &decoded, format, 2).is_none());
+                skpwright::StreamDocument::verify_bytes(&bytes).unwrap();
+                let mut damaged = bytes.clone();
+                damaged.pop();
+                assert!(skpwright::StreamDocument::verify_bytes(&damaged).is_err());
+                let mut file_model = decoded.clone();
+                let root = file_model.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap();
+                root.relationships.push([1, 2]);
+                let mut oversized = root.mesh.faces[0].clone();
+                oversized.outer.resize(513, 0);
+                root.mesh.faces.push(oversized);
+                crate::read_view(&mut response, &file_model, format, 4, true).unwrap();
+                let view: Value = serde_json::from_slice(&response.bytes).unwrap();
+                let warnings = view["warnings"].as_array().unwrap();
+                for warning in ["metadata", "textures", "faces"] {
+                    assert!(warnings.iter().any(|entry| entry == warning));
+                }
+                assert_eq!(view["placementExport"], false);
+                assert_eq!(view["meshes"][0][3].as_array().unwrap().len(), 1);
+                let face = &view["meshes"][0][3][0];
+                let material = &view["materials"][face[1].as_u64().unwrap() as usize];
+                assert_eq!(material.as_array().unwrap().len(), 3);
+                assert_eq!(face.as_array().unwrap().len(), 8);
                 response.bytes.clear();
-                crate::read_view(&mut response, &decoded, format, 3).unwrap();
+                assert!(crate::read_view(&mut response, &decoded, format, 2, false).is_none());
+                response.bytes.clear();
+                crate::read_view(&mut response, &decoded, format, 3, false).unwrap();
                 let view: Value = serde_json::from_slice(&response.bytes).unwrap();
                 assert_eq!(view["format"], "archita-skp-view-v3");
                 let face = &view["meshes"][0][3][0];
@@ -774,7 +797,7 @@ mod tests {
                     .find(|run| run.def_index.is_none()).unwrap().mesh.faces[0].texture;
                 texture.as_mut().unwrap().front[2] = 1e-17;
                 response.bytes.clear();
-                crate::read_view(&mut response, &decoded, format, 4).unwrap();
+                crate::read_view(&mut response, &decoded, format, 4, false).unwrap();
                 let view: Value = serde_json::from_slice(&response.bytes).unwrap();
                 assert_eq!(view["format"], "archita-skp-view-v4");
                 assert!(view["meshes"][0][3][0][8][0].as_array().unwrap().iter().any(|pair| {
@@ -785,7 +808,7 @@ mod tests {
                 decoded.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap()
                     .mesh.faces[0].texture.as_mut().unwrap().front[2] = 1e-4;
                 response.bytes.clear();
-                assert!(crate::read_view(&mut response, &decoded, format, 4).is_none());
+                assert!(crate::read_view(&mut response, &decoded, format, 4, false).is_none());
             }
         }
     }

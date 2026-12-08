@@ -127,6 +127,7 @@ pub(crate) struct Ar<'a> {
     /// Reading: the objects being read, outermost first.
     open: Vec<Frame>,
     rd: Option<&'a [u8]>,
+    expected: Option<&'a [u8]>,
     pos: usize,
     out: Vec<u8>,
     /// The last slot assigned (the map is 1-based).
@@ -215,6 +216,7 @@ impl<'a> Ar<'a> {
             collected: None,
             open: Vec::new(),
             rd: Some(d),
+            expected: None,
             pos,
             out: Vec::new(),
             slots: 0,
@@ -229,12 +231,13 @@ impl<'a> Ar<'a> {
         }
     }
 
-    pub fn writer(release: Release) -> Ar<'static> {
+    pub fn writer(release: Release) -> Ar<'a> {
         Ar {
             release,
             collected: None,
             open: Vec::new(),
             rd: None,
+            expected: None,
             pos: 0,
             out: Vec::new(),
             slots: 0,
@@ -249,13 +252,31 @@ impl<'a> Ar<'a> {
         }
     }
 
+    pub fn comparing(bytes: &'a [u8], release: Release) -> Ar<'a> {
+        let mut ar = Self::writer(release);
+        ar.expected = Some(bytes);
+        ar
+    }
+
+    pub fn compare_finished(&self, length: usize) -> R {
+        if self.pos == length {
+            Ok(())
+        } else {
+            Err(Self::mismatch(self.pos))
+        }
+    }
+
+    fn mismatch(at: usize) -> Error {
+        Error(format!("the file does not reproduce from its records: first difference at {at:#x}"))
+    }
+
     pub fn reading(&self) -> bool {
         self.rd.is_some()
     }
 
     /// The stream offset: bytes read, or bytes written.
     pub fn pos(&self) -> usize {
-        if self.reading() {
+        if self.reading() || self.expected.is_some() {
             self.pos
         } else {
             self.out.len()
@@ -335,6 +356,15 @@ impl<'a> Ar<'a> {
 
     pub fn write_block(&mut self, bytes: &[u8]) -> R {
         debug_assert!(!self.reading());
+        if let Some(expected) = self.expected {
+            let end = self.pos.saturating_add(bytes.len());
+            if expected.get(self.pos..end) != Some(bytes) {
+                let offset = expected[self.pos..].iter().zip(bytes).take_while(|(a, b)| a == b).count();
+                return Err(Self::mismatch(self.pos + offset));
+            }
+            self.pos = end;
+            return Ok(());
+        }
         let length = self.out.len().saturating_add(bytes.len());
         crate::output_budget::check(length)?;
         if length > self.out.capacity() && crate::output_budget::limit() != usize::MAX {

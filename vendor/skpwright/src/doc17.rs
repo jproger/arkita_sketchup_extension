@@ -42,18 +42,7 @@ pub(crate) fn repacked(d: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// [`StreamDocument::verify`] of a file's bytes.
 pub(crate) fn verify(d: &[u8]) -> Result<(), Error> {
-    let written = repacked(d)?;
-    if written == d {
-        return Ok(());
-    }
-    let at = written
-        .iter()
-        .zip(d)
-        .position(|(a, b)| a != b)
-        .unwrap_or(written.len().min(d.len()));
-    Err(Error(format!(
-        "the file does not reproduce from its records: first difference at {at:#x}"
-    )))
+    crate::file17::File17::read(d)?.verify(d)
 }
 
 /// [`StreamDocument::records`] of a file's bytes.
@@ -182,7 +171,12 @@ impl StreamDocument {
     /// first structure that does not fit, or an undecoded one
     /// (`SKP_FORMAT.md` §15).
     pub fn verify(&self) -> Result<(), Error> {
-        verify(&self.bytes)
+        Self::verify_bytes(&self.bytes)
+    }
+
+    /// Verify the original bytes without constructing an editable document.
+    pub fn verify_bytes(bytes: &[u8]) -> Result<(), Error> {
+        verify(bytes)
     }
 
     /// Write the file anew from its records: what [`verify`](Self::verify)

@@ -2375,20 +2375,29 @@ impl File17 {
     /// declared where they are first used and every reference is written
     /// as the slot its object received.
     pub fn write(&self) -> R<Vec<u8>> {
-        let mut f = self.clone();
         let mut ar = Ar::writer(self.release);
+        self.clone().write_archive(&mut ar)?;
+        Ok(ar.into_bytes())
+    }
+
+    pub fn verify(mut self, bytes: &[u8]) -> R {
+        let mut ar = Ar::comparing(bytes, self.release);
+        self.write_archive(&mut ar)?;
+        ar.compare_finished(bytes.len())
+    }
+
+    fn write_archive(&mut self, ar: &mut Ar<'_>) -> R {
         // The inventory itself is declared with schema 0.
         ar.set_schema("CVersionMap", 0);
         for (class, schema) in self.schemas()?.iter().chain(&self.declared) {
             ar.set_schema(class, *schema);
         }
-        ar.str(&mut f.doc_type)?;
-        ar.str(&mut f.version)?;
-        ar.bytes(&mut f.guid)?;
-        ar.str(&mut f.doc_name)?;
-        ar.u32(&mut f.seed)?;
-        archive(&mut ar, &mut f)?;
-        Ok(ar.into_bytes())
+        ar.str(&mut self.doc_type)?;
+        ar.str(&mut self.version)?;
+        ar.bytes(&mut self.guid)?;
+        ar.str(&mut self.doc_name)?;
+        ar.u32(&mut self.seed)?;
+        archive(ar, self)
     }
 }
 

@@ -15,6 +15,9 @@ macro_rules! diagnostic {
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const IMPORT_FILE_LIMIT: u64 = 128 * 1024 * 1024;
+const LEGACY_FILE_VIEW_LIMIT: usize = 48 * 1024 * 1024;
+const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
+const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
 const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
@@ -144,8 +147,8 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
     out.write_all(b"]").ok()
 }
 
-fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8) -> Option<()> {
-    let textured_clipboard = view_version >= 3;
+fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8, legacy_file_import: bool) -> Option<()> {
+    let textured_clipboard = view_version >= 3 && !legacy_file_import;
     let modern = matches!(format, ImportFormat::Zip);
     let has_persistent_ids = match format {
         ImportFormat::Stream(release) => release.has_pids(),
@@ -158,7 +161,8 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
     if !model.texts.is_empty() || !model.dimensions.is_empty() || !model.radial_dimensions.is_empty() {
         warnings.push("annotations");
     }
-    if !model.classifications.is_empty() || !model.features.is_empty() {
+    if !model.classifications.is_empty() || !model.features.is_empty() ||
+        (legacy_file_import && model.geometry.iter().any(|run| !run.relationships.is_empty())) {
         warnings.push("metadata");
     }
     if model.units.length_unit > 4 {
@@ -207,6 +211,15 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                 }));
                 serde_json::to_writer(&mut *out, &colorization).ok()?;
                 out.write_all(b"}]").ok()?;
+            }
+            Material::Textured { name, avg_rgba, opacity, .. } if legacy_file_import => {
+                if !(0.0..=1.0).contains(opacity) { diagnostic!("Invalid material opacity"); return None; }
+                if !warnings.contains(&"textures") {
+                    warnings.push("textures");
+                }
+                let rgba = avg_rgba.unwrap_or([255; 4]);
+                let color = [rgba[0], rgba[1], rgba[2], 255];
+                write!(out, "[{},{color:?},{opacity}]", JsonString(name)).ok()?;
             }
             Material::Textured { .. } => {
                 diagnostic!("{}", if textured_clipboard { "Texture image or dimensions missing" } else { "Textured material" });
@@ -280,7 +293,7 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
         if owner == -1 { root_count += 1; }
         if !run.sections.is_empty() || !run.polylines.is_empty() || !run.images.is_empty()
             || run.topology.images_placed != 0
-            || !run.relationships.is_empty()
+            || (!legacy_file_import && !run.relationships.is_empty())
         {
             diagnostic!("Unsupported entity list: sections={}, polylines={}, images={}, relations={}",
                 run.sections.len(), run.polylines.len(),
@@ -314,20 +327,29 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
             advance();
         }
         out.write_all(b"],[").ok()?;
-        for (index, face) in run.mesh.faces.iter().enumerate() {
+        let mut written_faces = 0;
+        for face in &run.mesh.faces {
             let ring_limit = if view_version >= 4 { 512 } else { 128 };
             let rings = || std::iter::once(&face.outer).chain(&face.holes);
             let boundary_size = rings().try_fold(0_usize, |count, ring| count.checked_add(ring.len()));
             if rings().any(|ring| !(3..=ring_limit).contains(&ring.len())) ||
                 (view_version >= 4 && boundary_size.is_none_or(|count| count > ring_limit))
             {
+                if legacy_file_import {
+                    if !warnings.contains(&"faces") {
+                        warnings.push("faces");
+                    }
+                    advance();
+                    continue;
+                }
                 diagnostic!("Unsupported face: outer={}, largest hole={}", face.outer.len(),
                     face.holes.iter().map(Vec::len).max().unwrap_or(0));
                 return None;
             }
             let front = material(face.front_material)?;
             let back = material(face.back_material)?;
-            out.separate(index)?;
+            out.separate(written_faces)?;
+            written_faces += 1;
             write!(out, "[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
                 face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes).ok()?;
             if textured_clipboard {
@@ -398,9 +420,10 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
     write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
 
-fn write_view(model: &Model, format: ImportFormat, view_version: u8) -> io::Result<()> {
-    let mut view = ViewWriter { bytes: Vec::new(), limit: LIMIT as usize, exceeded: false };
-    if read_view(&mut view, model, format, view_version).is_none() {
+fn write_view(model: &Model, format: ImportFormat, view_version: u8, legacy_file_import: bool) -> io::Result<()> {
+    let limit = if legacy_file_import { LEGACY_FILE_VIEW_LIMIT } else { LIMIT as usize };
+    let mut view = ViewWriter { bytes: Vec::new(), limit, exceeded: false };
+    if read_view(&mut view, model, format, view_version, legacy_file_import).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
             std::process::exit(VIEW_LIMIT_EXIT);
@@ -492,6 +515,9 @@ fn main() -> io::Result<()> {
     let mut bytes = Vec::new();
     io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit { std::process::exit(SIZE_LIMIT_EXIT); }
+    if operation == "read" {
+        bytes.shrink_to_fit();
+    }
     report_progress("convert", None);
     if operation == "write-clipboard" {
         if arguments.next().is_some() { std::process::exit(3); }
@@ -558,7 +584,43 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Zip, view_version);
+        return write_view(&model, ImportFormat::Zip, view_version, false);
+    }
+    if operation == "read" && !clipboard_read && arguments.next().is_none() {
+        if detect_container(bytes) != Container::Stream {
+            std::process::exit(2)
+        }
+        let Some((version, _)) = skpwright::header_info(bytes) else {
+            std::process::exit(2)
+        };
+        if !Release::of_version(&version).is_some_and(Release::grammar) {
+            diagnostic!("Unsupported stream release");
+            std::process::exit(3)
+        }
+        fn file_textures<T>(read: impl FnOnce() -> T) -> T {
+            texture_budget::with_limits(LEGACY_FILE_IMAGE_LIMIT, LEGACY_FILE_IMAGE_TOTAL, read)
+                .unwrap_or_else(|error| {
+                    diagnostic!("{error}");
+                    std::process::exit(VIEW_LIMIT_EXIT)
+                })
+        }
+        if let Err(error) = file_textures(|| StreamDocument::verify_bytes(bytes)) {
+            diagnostic!("File grammar check failed: {error}");
+            std::process::exit(2);
+        }
+        let model = match file_textures(|| Model::parse(bytes)) {
+            Ok(model) => model,
+            Err(error) => {
+                diagnostic!("Stream model cannot be read: {error}");
+                std::process::exit(2)
+            }
+        };
+        let Some(release) = model.release() else { std::process::exit(3) };
+        if model.diagnostics.iter().any(Diagnostic::is_desync) {
+            diagnostic!("Incomplete model");
+            std::process::exit(3);
+        }
+        return write_view(&model, ImportFormat::Stream(release), 4, true);
     }
     let Ok(mut document) = texture_limited(|| StreamDocument::open(bytes)) else { std::process::exit(2) };
     let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
@@ -572,7 +634,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release), view_version);
+        return write_view(&model, ImportFormat::Stream(release), view_version, false);
     }
     if release != Release::R2020 {
         diagnostic!("Expected SKP 2020");
