@@ -14,7 +14,8 @@ macro_rules! diagnostic {
 }
 
 const LIMIT: u64 = 16 * 1024 * 1024;
-const IMPORT_FILE_LIMIT: u64 = 32 * 1024 * 1024;
+const IMPORT_FILE_LIMIT: u64 = 128 * 1024 * 1024;
+const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
 
@@ -483,7 +484,7 @@ fn main() -> io::Result<()> {
     let clipboard_read = view_version >= 3 || operation == "read-clipboard";
     let limit = match operation.as_str() {
         "read" => IMPORT_FILE_LIMIT,
-        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" => IMPORT_FILE_LIMIT + 4,
+        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" => CLIPBOARD_FILE_LIMIT + 4,
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
@@ -532,7 +533,8 @@ fn main() -> io::Result<()> {
         if operation != "read" || arguments.next().is_some() {
             std::process::exit(3);
         }
-        match zip_budget::check(bytes) {
+        let compressed_limit = if clipboard_read { CLIPBOARD_FILE_LIMIT } else { IMPORT_FILE_LIMIT };
+        match zip_budget::check(bytes, compressed_limit as usize) {
             Ok(()) => {},
             Err(zip_budget::ZipBudgetError::Invalid) => std::process::exit(2),
             Err(zip_budget::ZipBudgetError::TooLarge) => {

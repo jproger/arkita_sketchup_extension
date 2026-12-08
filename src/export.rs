@@ -706,7 +706,7 @@ mod tests {
             let error = write_model(&input, version, 64).unwrap_err();
             assert!(error.contains(skpwright::output_budget::LIMIT_MESSAGE), "{version}: {error}");
             if version == "modern" {
-                crate::zip_budget::check(&bytes).unwrap();
+                crate::zip_budget::check(&bytes, crate::LIMIT as usize).unwrap();
             }
             let mut decoded = skpwright::texture_budget::limited(|| Model::parse(&bytes)).unwrap().unwrap();
             let images = decoded.materials.iter().filter_map(|material| match material {
