@@ -18,6 +18,8 @@ const IMPORT_FILE_LIMIT: u64 = 128 * 1024 * 1024;
 const LEGACY_FILE_VIEW_LIMIT: usize = 48 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
+#[cfg(windows)]
+const LARGE_LEGACY_FILE_THRESHOLD: usize = 32 * 1024 * 1024;
 const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
@@ -493,10 +495,10 @@ fn export_failure(error: String) -> ! {
 
 fn main() -> io::Result<()> {
     #[cfg(windows)]
-    if let Err(error) = process_budget::apply() {
+    let process_budget = process_budget::ProcessBudget::apply().unwrap_or_else(|error| {
         diagnostic!("Unable to apply Windows conversion limits: {error}");
         std::process::exit(6);
-    }
+    });
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
     let view_version = match operation.as_str() {
@@ -596,6 +598,15 @@ fn main() -> io::Result<()> {
         if !Release::of_version(&version).is_some_and(Release::grammar) {
             diagnostic!("Unsupported stream release");
             std::process::exit(3)
+        }
+        // Legacy grammar verification and model construction can temporarily
+        // retain more memory on large files than the default conversion job.
+        #[cfg(windows)]
+        if bytes.len() > LARGE_LEGACY_FILE_THRESHOLD {
+            process_budget.allow_large_legacy_import().unwrap_or_else(|error| {
+                diagnostic!("Unable to reserve the large legacy import budget: {error}");
+                std::process::exit(VIEW_LIMIT_EXIT)
+            });
         }
         fn file_textures<T>(read: impl FnOnce() -> T) -> T {
             texture_budget::with_limits(LEGACY_FILE_IMAGE_LIMIT, LEGACY_FILE_IMAGE_TOTAL, read)
