@@ -13,6 +13,44 @@ use crate::ar17::{Ar, R, S16};
 use crate::model::Error;
 use crate::Release;
 
+fn polyline_points(ar: &mut Ar<'_>, points: &mut Vec<[f64; 3]>) -> R {
+    let n = ar.count(points.len())?;
+    if ar.reading() {
+        if n > ar.remaining() / (3 * std::mem::size_of::<f64>()) {
+            return Err(Error(format!("polyline count {n} exceeds remaining coordinate bytes")));
+        }
+        points.clear();
+        points.try_reserve_exact(n).map_err(|_| Error("cannot reserve polyline points".into()))?;
+        points.resize(n, [0.0; 3]);
+    }
+    for point in points.iter_mut() { ar.f64s(point)?; }
+    Ok(())
+}
+
+#[cfg(test)]
+mod polyline_budget_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_coordinates_before_allocating() {
+        let bytes = [3u8, 0, 0, 0, 0, 0, 0];
+        let mut reader = Ar::reader(&bytes, 0, Release::R2020);
+        let mut points = Vec::new();
+        assert!(polyline_points(&mut reader, &mut points).is_err());
+        assert_eq!(points.capacity(), 0);
+    }
+
+    #[test]
+    fn reads_complete_coordinates() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for value in [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0] { bytes.extend_from_slice(&value.to_le_bytes()); }
+        let mut reader = Ar::reader(&bytes, 0, Release::R2020);
+        let mut points = Vec::new();
+        polyline_points(&mut reader, &mut points).unwrap();
+        assert_eq!(points, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    }
+}
+
 /// A payload: an image, a schema archive, a block of fields.
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct Blob(pub Vec<u8>);
@@ -1922,15 +1960,7 @@ pub(crate) fn layout(ar: &mut Ar, b: &mut Body) -> R {
         Body::Polyline(v) => {
             pre(ar, &mut v.pre)?;
             drawbase(ar, &mut v.drawbase)?;
-            let n = ar.count(v.points.len())?;
-            if ar.reading() {
-                v.points.clear();
-                v.points.resize(n, [0.0; 3]);
-            }
-            for p in v.points.iter_mut() {
-                ar.f64s(p)?;
-            }
-            Ok(())
+            polyline_points(ar, &mut v.points)
         }
         Body::Text(v) => {
             pre(ar, &mut v.pre)?;

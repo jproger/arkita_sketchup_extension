@@ -1740,7 +1740,6 @@ mod tests {
                 let Body::Dib(dib) = b else { continue };
                 let magic: String = dib
                     .data
-                    .0
                     .iter()
                     .take(4)
                     .map(|b| format!("{b:02x}"))
