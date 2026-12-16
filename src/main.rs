@@ -3,7 +3,7 @@ use skpwright::{Container, DefinitionKind, Diagnostic, Document, Material, MeshF
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 mod export;
 #[cfg(windows)]
@@ -15,12 +15,11 @@ macro_rules! diagnostic {
 }
 
 const LIMIT: u64 = 16 * 1024 * 1024;
-const IMPORT_FILE_LIMIT: u64 = 128 * 1024 * 1024;
-const LEGACY_FILE_VIEW_LIMIT: usize = 96 * 1024 * 1024;
+// Keep the source and converted-view budgets in sync with the desktop file reader.
+const IMPORT_FILE_LIMIT: usize = 512 * 1024 * 1024;
+const FILE_VIEW_LIMIT: usize = 768 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
-#[cfg(windows)]
-const LARGE_LEGACY_FILE_THRESHOLD: usize = 32 * 1024 * 1024;
 const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
@@ -42,35 +41,33 @@ impl fmt::Display for JsonString<'_> {
     }
 }
 
-struct ViewWriter {
-    bytes: Vec<u8>,
-    limit: usize,
+struct ViewWriter<W> {
+    output: W,
+    remaining: usize,
     exceeded: bool,
 }
 
-impl Write for ViewWriter {
+impl<W: Write> Write for ViewWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let remaining = self.limit - self.bytes.len();
-        if data.len() > remaining {
+        if data.len() > self.remaining {
             self.exceeded = true;
             return Err(io::Error::other("converted view exceeds the output budget"));
         }
-        let length = self.bytes.len() + data.len();
-        if length > self.bytes.capacity() {
-            let capacity = length.max(self.bytes.capacity().saturating_mul(2)).max(4096);
-            self.bytes.try_reserve_exact(capacity.min(self.limit) - self.bytes.len())
-                .map_err(io::Error::other)?;
-        }
-        self.bytes.extend_from_slice(data);
-        Ok(data.len())
+        let written = self.output.write(data)?;
+        self.remaining -= written;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.output.flush()
     }
 }
 
-impl ViewWriter {
+impl<W: Write> ViewWriter<W> {
+    fn new(output: W, limit: usize) -> Self {
+        Self { output, remaining: limit, exceeded: false }
+    }
+
     fn separate(&mut self, index: usize) -> Option<()> {
         if index != 0 { self.write_all(b",").ok()?; }
         Some(())
@@ -115,8 +112,30 @@ fn report_diagnostic(message: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "arkita-diagnostic-v1 {}", line.0);
 }
 
-fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, material: Option<&Material>,
-                          vertices: &[[f64; 3]]) -> Option<()> {
+fn projection_direction(face: &MeshFace, side: Side, format: ImportFormat) -> Option<[f64; 3]> {
+    let texture = face.texture.as_ref()?;
+    let (flags, direction) = match side {
+        Side::Front => (texture.flags[0], texture.front_extra),
+        Side::Back => (texture.flags[1], texture.back_extra),
+    };
+    let projected = match format {
+        ImportFormat::Stream(_) => flags & 0x02 != 0,
+        // VFF 0x2714 stores the mapping type; 0x2716 stores its direction.
+        ImportFormat::Zip => matches!(flags, 2 | 3),
+    };
+    projected.then_some(direction)
+}
+
+fn zip_projection_frame([x, y, z]: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    // SketchUp uses Y as the reference axis for nearly horizontal planes.
+    let u = if x.abs() < 1e-3 && y.abs() < 1e-3 { [z, 0.0, -x] } else { [-y, x, 0.0] };
+    let length = u[0].hypot(u[1]).hypot(u[2]);
+    let [ux, uy, uz] = u.map(|coordinate| coordinate / length);
+    ([ux, uy, uz], [y * uz - z * uy, z * ux - x * uz, x * uy - y * ux])
+}
+
+fn write_face_coordinates(out: &mut ViewWriter<impl Write>, face: &MeshFace, side: Side, material: Option<&Material>,
+                          vertices: &[[f64; 3]], format: ImportFormat, homogeneous: bool) -> Option<()> {
     let Some(Material::Textured { applied_size_in: Some(size), .. }) = material else {
         return out.write_all(b"null").ok();
     };
@@ -124,9 +143,30 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
         let matrix = if side == Side::Front { &texture.front } else { &texture.back };
         matrix[2] != 0.0 || matrix[5] != 0.0
     });
-    let mapping = face.uv_xform(side, *size)?;
+    let direction = projection_direction(face, side, format);
+    let mapping = if let Some(direction) = direction {
+        let length = direction[0].hypot(direction[1]).hypot(direction[2]);
+        if length == 0.0 || !length.is_finite() {
+            diagnostic!("Invalid direction on a projected texture");
+            return None;
+        }
+        let unit = direction.map(|coordinate| coordinate / length);
+        match format {
+            ImportFormat::Stream(_) => {
+                let mut projected = face.clone();
+                projected.normal = unit;
+                projected.uv_xform(side, *size)?
+            }
+            ImportFormat::Zip => {
+                let (u, v) = zip_projection_frame(unit);
+                face.uv_xform_in_frame(side, *size, u, v)?
+            }
+        }
+    } else {
+        face.uv_xform(side, *size)?
+    };
     let corners = || std::iter::once(&face.outer).chain(&face.holes).flatten();
-    if projective {
+    if projective && !homogeneous {
         // SketchUp can write rounding residue in projective coefficients of
         // affine placements. Compare the divisor over the entire face.
         let first = *vertices.get(*corners().next()? as usize)?;
@@ -140,14 +180,26 @@ fn write_face_coordinates(out: &mut ViewWriter, face: &MeshFace, side: Side, mat
             }
         }
     }
+    let metadata = homogeneous && direction.is_some();
+    if let Some(direction) = direction.filter(|_| metadata) {
+        write!(out, "{{\"projectionDirection\":{direction:?},\"uvq\":").ok()?;
+    }
     out.write_all(b"[").ok()?;
     for (index, &vertex) in corners().enumerate() {
-        let uv = mapping.apply(*vertices.get(vertex as usize)?);
-        if !uv.iter().all(|coordinate| coordinate.is_finite()) { return None; }
+        let point = *vertices.get(vertex as usize)?;
         out.separate(index)?;
-        write!(out, "{uv:?}").ok()?;
+        if homogeneous {
+            let [u, v, q] = mapping.apply_homogeneous(point);
+            let uvq = [u / size.0, v / size.1, q];
+            if q == 0.0 || !uvq.iter().all(|coordinate| coordinate.is_finite()) { return None; }
+            write!(out, "{uvq:?}").ok()?;
+        } else {
+            let uv = mapping.apply(point);
+            if !uv.iter().all(|coordinate| coordinate.is_finite()) { return None; }
+            write!(out, "{uv:?}").ok()?;
+        }
     }
-    out.write_all(b"]").ok()
+    out.write_all(if metadata { b"]}" } else { b"]" }).ok()
 }
 
 fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<usize>) {
@@ -201,10 +253,11 @@ fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<us
     (definitions, materials, image_material_references)
 }
 
-fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> Option<()> {
+fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
     let legacy_file_import = file_import && !modern;
     let textured_clipboard = view_version >= 3 && !file_import;
+    let homogeneous = view_version >= 5;
     let (image_definitions, image_materials, image_material_references) = if file_import && view_version >= 3 {
         image_resources(model)
     } else {
@@ -246,7 +299,7 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
             }
             Material::Textured { name, applied_size_in: Some((width, height)), image_bytes: Some(image),
                 avg_rgba, texture_avg_rgba, colorized, colorize_type, opacity, .. }
-                if textured_clipboard || image_materials.contains(&index) => {
+                if textured_clipboard || homogeneous || image_materials.contains(&index) => {
                 let mime = if image.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
                     else if image.starts_with(b"\xff\xd8\xff") { "image/jpeg" }
                     else { diagnostic!("Unsupported texture image format"); return None; };
@@ -462,7 +515,7 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
             written_faces += 1;
             write!(out, "[{:?},{front},{back},{},{},{},{},{:?}", face.outer, face.hidden,
                 face.casts_shadows, face.receives_shadows, tag(face.layer)?, face.holes).ok()?;
-            if textured_clipboard || is_image {
+            if textured_clipboard || homogeneous || is_image {
                 let material_at = |index: i64| model.materials.get(index as usize);
                 let front_material = material_at(front);
                 let back_material = material_at(back);
@@ -470,10 +523,10 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
                     matches!(material, Some(Material::Textured { applied_size_in: Some(_), .. })))
                 {
                     out.write_all(b",[").ok()?;
-                    write_face_coordinates(out, face, Side::Front, front_material, &run.mesh.vertices)?;
+                    write_face_coordinates(out, face, Side::Front, front_material, &run.mesh.vertices, format, homogeneous)?;
                     out.write_all(b",").ok()?;
                     let back_side = if use_front_on_back { Side::Front } else { Side::Back };
-                    write_face_coordinates(out, face, back_side, back_material, &run.mesh.vertices)?;
+                    write_face_coordinates(out, face, back_side, back_material, &run.mesh.vertices, format, homogeneous)?;
                     out.write_all(b"]").ok()?;
                 }
             }
@@ -550,8 +603,9 @@ fn read_view(out: &mut ViewWriter, model: &Model, format: ImportFormat, view_ver
 }
 
 fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> io::Result<()> {
-    let limit = if file_import && matches!(format, ImportFormat::Stream(_)) { LEGACY_FILE_VIEW_LIMIT } else { LIMIT as usize };
-    let mut view = ViewWriter { bytes: Vec::new(), limit, exceeded: false };
+    let limit = if file_import { FILE_VIEW_LIMIT } else { LIMIT as usize };
+    let stdout = io::stdout().lock();
+    let mut view = ViewWriter::new(io::BufWriter::with_capacity(256 * 1024, stdout), limit);
     if read_view(&mut view, model, format, view_version, file_import).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
@@ -560,7 +614,30 @@ fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import
         std::process::exit(3);
     }
     report_progress("write", None);
-    io::stdout().lock().write_all(&view.bytes)
+    view.flush()
+}
+
+// Reading the file is bounded even when stdin has no known size. In particular,
+// EOF at exactly the limit does not require the buffer to grow beyond the limit.
+fn read_file_source(mut input: impl BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(Some(bytes));
+        }
+        if chunk.len() > limit - bytes.len() {
+            return Ok(None);
+        }
+        let size = bytes.len() + chunk.len();
+        if size > bytes.capacity() {
+            let capacity = size.max(bytes.capacity().saturating_mul(2)).min(limit);
+            bytes.try_reserve_exact(capacity - bytes.len()).map_err(io::Error::other)?;
+        }
+        bytes.extend_from_slice(chunk);
+        let count = chunk.len();
+        input.consume(count);
+    }
 }
 
 fn texture_limited<T>(read: impl FnOnce() -> T) -> T {
@@ -621,32 +698,38 @@ fn export_failure(error: String) -> ! {
 }
 
 fn main() -> io::Result<()> {
+    let mut arguments = std::env::args().skip(1);
+    let operation = arguments.next().unwrap_or_default();
+    let file_read = matches!(operation.as_str(), "read" | "read-uvq");
     #[cfg(windows)]
-    let process_budget = process_budget::ProcessBudget::apply().unwrap_or_else(|error| {
+    let _process_budget = process_budget::ProcessBudget::apply(file_read).unwrap_or_else(|error| {
         diagnostic!("Unable to apply Windows conversion limits: {error}");
         std::process::exit(6);
     });
-    let mut arguments = std::env::args().skip(1);
-    let operation = arguments.next().unwrap_or_default();
+    if operation == "probe-uvq" {
+        return io::stdout().lock().write_all(b"arkita-skp-uvq-v1");
+    }
     let view_version = match operation.as_str() {
+        "read-uvq" | "read-clipboard-v5" => 5,
         "read-clipboard-v4" => 4,
         "read-clipboard-v3" => 3,
         _ => 2,
     };
-    let clipboard_read = view_version >= 3 || operation == "read-clipboard";
+    let clipboard_read = operation.starts_with("read-clipboard");
     let limit = match operation.as_str() {
-        "read" => IMPORT_FILE_LIMIT,
-        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" => CLIPBOARD_FILE_LIMIT + 4,
+        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" | "read-clipboard-v5" => CLIPBOARD_FILE_LIMIT + 4,
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
     report_progress("read", None);
-    let mut bytes = Vec::new();
-    io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit { std::process::exit(SIZE_LIMIT_EXIT); }
-    if operation == "read" {
-        bytes.shrink_to_fit();
-    }
+    let bytes = if file_read {
+        read_file_source(io::stdin().lock(), IMPORT_FILE_LIMIT)?.unwrap_or_else(|| std::process::exit(SIZE_LIMIT_EXIT))
+    } else {
+        let mut bytes = Vec::new();
+        io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit { std::process::exit(SIZE_LIMIT_EXIT); }
+        bytes
+    };
     report_progress("convert", None);
     if operation == "write-clipboard" {
         if arguments.next().is_some() { std::process::exit(3); }
@@ -671,7 +754,7 @@ fn main() -> io::Result<()> {
         Cow::Borrowed(model_bytes)
     };
     let bytes = normalized.as_ref();
-    let operation = if clipboard_read { "read" } else { operation.as_str() };
+    let operation = if clipboard_read || operation == "read-uvq" { "read" } else { operation.as_str() };
     if operation == "write-model" {
         if let Some(version) = arguments.next().filter(|_| arguments.next().is_none()) {
             match export::write_model(bytes, &version, LIMIT as usize) {
@@ -688,8 +771,7 @@ fn main() -> io::Result<()> {
         if operation != "read" || arguments.next().is_some() {
             std::process::exit(3);
         }
-        let compressed_limit = if clipboard_read { CLIPBOARD_FILE_LIMIT } else { IMPORT_FILE_LIMIT };
-        match zip_budget::check(bytes, compressed_limit as usize) {
+        match zip_budget::check(bytes, file_read) {
             Ok(()) => {},
             Err(zip_budget::ZipBudgetError::Invalid) => std::process::exit(2),
             Err(zip_budget::ZipBudgetError::TooLarge) => {
@@ -697,7 +779,6 @@ fn main() -> io::Result<()> {
                 std::process::exit(VIEW_LIMIT_EXIT);
             },
         }
-        let Ok(model) = texture_limited(|| Model::parse(bytes)) else { std::process::exit(2) };
         let Ok(document) = Document::open(bytes) else { std::process::exit(2) };
         if !document.revision().is_some_and(|revision| revision.number() <= Revision::NEWEST.number()) {
             diagnostic!("Unsupported ZIP model revision");
@@ -707,13 +788,15 @@ fn main() -> io::Result<()> {
             diagnostic!("Archive grammar check failed: {error}");
             std::process::exit(3);
         }
+        let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
+        drop(document);
         if let Some(diagnostic) = model.diagnostics.iter().find(|diagnostic| {
             diagnostic.is_desync() || matches!(diagnostic, Diagnostic::NewerRevision { .. })
         }) {
             diagnostic!("Incomplete model: {diagnostic:?}");
             std::process::exit(3);
         }
-        let version = if !clipboard_read && model.geometry.iter().any(|run| !run.images.is_empty()) { 4 } else { view_version };
+        let version = if !clipboard_read && view_version < 4 && model.geometry.iter().any(|run| !run.images.is_empty()) { 4 } else { view_version };
         return write_view(&model, ImportFormat::Zip, version, !clipboard_read);
     }
     if operation == "read" && !clipboard_read && arguments.next().is_none() {
@@ -726,15 +809,6 @@ fn main() -> io::Result<()> {
         if !Release::of_version(&version).is_some_and(Release::grammar) {
             diagnostic!("Unsupported stream release");
             std::process::exit(3)
-        }
-        // Legacy grammar verification and model construction can temporarily
-        // retain more memory on large files than the default conversion job.
-        #[cfg(windows)]
-        if bytes.len() > LARGE_LEGACY_FILE_THRESHOLD {
-            process_budget.allow_large_legacy_import().unwrap_or_else(|error| {
-                diagnostic!("Unable to reserve the large legacy import budget: {error}");
-                std::process::exit(VIEW_LIMIT_EXIT)
-            });
         }
         fn file_textures<T>(read: impl FnOnce() -> T) -> T {
             texture_budget::with_limits(LEGACY_FILE_IMAGE_LIMIT, LEGACY_FILE_IMAGE_TOTAL, read)
@@ -759,7 +833,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release), 4, true);
+        return write_view(&model, ImportFormat::Stream(release), view_version.max(4), true);
     }
     let Ok(mut document) = texture_limited(|| StreamDocument::open(bytes)) else { std::process::exit(2) };
     let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
@@ -862,7 +936,7 @@ fn main() -> io::Result<()> {
 mod file_view_tests {
     use super::*;
     use base64::Engine;
-    use skpwright::{Definition, GeometryRun, ImagePlacement, MeshEdge, PlacedInstance};
+    use skpwright::{Definition, FaceTexture, GeometryRun, ImagePlacement, MeshEdge, PlacedInstance};
 
     fn placed_image_model(png: &str) -> Model {
         let mut model = Model::default();
@@ -922,9 +996,9 @@ mod file_view_tests {
                 std::fs::write(std::path::Path::new(&directory).join(name), &bytes).unwrap();
             }
             let parsed = Model::parse(&bytes).unwrap();
-            let mut out = ViewWriter { bytes: Vec::new(), limit: 32768, exceeded: false };
+            let mut out = ViewWriter::new(Vec::new(), 32768);
             assert!(read_view(&mut out, &parsed, format, 4, true).is_some());
-            let view: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+            let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
             let expected_warnings = if matches!(format, ImportFormat::Zip) {
                 serde_json::json!(["presentation"])
             } else {
@@ -952,6 +1026,71 @@ mod file_view_tests {
     }
 
     #[test]
+    fn zip_projection_round_trips_both_sides_without_guessing_from_uvq() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP4z8DwHwgbGMA0EAAAP9cIeY8TiooAAAAASUVORK5CYII=";
+        let mut model = placed_image_model(png);
+        if let Material::Textured { applied_size_in, .. } = &mut model.materials[0] {
+            *applied_size_in = Some((2., 3.));
+        }
+        model.definitions.clear();
+        model.definition_links.clear();
+        let mut root = model.geometry.remove(1);
+        root.def_index = None;
+        for point in &mut root.mesh.vertices {
+            *point = point.map(|coordinate| coordinate / skpwright::INCH);
+        }
+        let face = &mut root.mesh.faces[0];
+        face.back_material = face.front_material;
+        let matrix = [1., 0., 0.125, 0., 1., 0., 0., 0., 1.];
+        face.texture = Some(Box::new(FaceTexture {
+            front: matrix,
+            back: matrix,
+            front_extra: [0., 0.6, 0.8],
+            back_extra: [0., 0., -1.],
+            front_pins: Vec::new(),
+            back_pins: Vec::new(),
+            flags: [3, 2],
+        }));
+        model.geometry = vec![root];
+        for flags in [[3, 2], [1, 0]] {
+            model.geometry[0].mesh.faces[0].texture.as_mut().unwrap().flags = flags;
+            let bytes = Document::from_model(&model).unwrap().write().unwrap();
+            Document::open(&bytes).unwrap().verify(&bytes).unwrap();
+            if flags == [3, 2] {
+                if let Some(path) = std::env::var_os("ARKITA_TEST_WRITE_ZIP_PROJECTION") {
+                    std::fs::write(path, &bytes).unwrap();
+                }
+            }
+            let parsed = Model::parse(&bytes).unwrap();
+            let mut out = ViewWriter::new(Vec::new(), 32768);
+            assert!(read_view(&mut out, &parsed, ImportFormat::Zip, 5, true).is_some());
+            let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
+            let data = &view["meshes"][0][3][0][8];
+            let [front, back] = if flags == [3, 2] {
+                assert_eq!(data[0]["projectionDirection"], serde_json::json!([0., 0.6, 0.8]));
+                assert_eq!(data[1]["projectionDirection"], serde_json::json!([0., 0., -1.]));
+                [&data[0]["uvq"], &data[1]["uvq"]]
+            } else {
+                assert!(data[0].is_array() && data[1].is_array());
+                [&data[0], &data[1]]
+            };
+            for (coordinates, last_uvq) in if flags == [3, 2] {
+                [(front, [-1., -0.8, 1.25]), (back, [-1., 1., 1.25])]
+            } else {
+                [(front, [1., 1., 0.75]), (back, [1., 1., 0.75])]
+            } {
+                assert_eq!(coordinates.as_array().unwrap().len(), 4);
+                for (value, expected) in coordinates[2].as_array().unwrap().iter().zip(last_uvq) {
+                    assert!((value.as_f64().unwrap() - expected).abs() < 1e-10,
+                        "expected {last_uvq:?}, got {}", coordinates[2]);
+                }
+            }
+        }
+        let (u, _) = zip_projection_frame([0., 0.00085, (1.0_f64 - 0.00085_f64.powi(2)).sqrt()]);
+        assert_eq!(u, [1., 0., 0.]);
+    }
+
+    #[test]
     fn legacy_file_omits_image_definitions_and_preserves_later_mesh_owners() {
         let run = |def_index| GeometryRun { def_index, ..Default::default() };
         let mut model = Model::default();
@@ -963,16 +1102,16 @@ mod file_view_tests {
         model.geometry = vec![run(Some(10)), run(Some(20)), run(None)];
         model.geometry[2].topology.images_placed = 1;
         let format = ImportFormat::Stream(Release::R2020);
-        let mut out = ViewWriter { bytes: Vec::new(), limit: 4096, exceeded: false };
+        let mut out = ViewWriter::new(Vec::new(), 4096);
         assert!(read_view(&mut out, &model, format, 4, true).is_some());
-        let view: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
         assert_eq!(view["warnings"], serde_json::json!(["images"]));
         assert_eq!(view["definitions"], serde_json::json!([["Component", "", false]]));
         assert_eq!(view["meshes"].as_array().unwrap().len(), 2);
         assert_eq!(view["meshes"][0][0], 0);
         assert_eq!(view["meshes"][1][0], -1);
         assert_eq!(view["placementExport"], false);
-        out.bytes.clear();
+        out = ViewWriter::new(Vec::new(), 4096);
         assert!(read_view(&mut out, &model, format, 4, false).is_none());
     }
 }
@@ -980,16 +1119,23 @@ mod file_view_tests {
 #[cfg(test)]
 mod clipboard_tests {
     use super::{CLIPBOARD_TRANSFORM_TAG, ViewWriter, clipboard_stream_model};
+
+    #[test]
+    fn bounded_file_input_accepts_the_exact_limit_and_rejects_one_more_byte() {
+        use std::io::{BufReader, Cursor};
+        let input = |bytes| BufReader::with_capacity(3, Cursor::new(bytes));
+        assert_eq!(super::read_file_source(input(b"12345678"), 8).unwrap().as_deref(), Some(&b"12345678"[..]));
+        assert_eq!(super::read_file_source(input(b"12345678"), 7).unwrap(), None);
+    }
     use std::io::Write;
 
     #[test]
     fn rejects_output_before_growing_the_buffer() {
-        let mut output = ViewWriter { bytes: Vec::new(), limit: 6, exceeded: false };
+        let mut output = ViewWriter::new(Vec::new(), 6);
         output.write_all(b"1234").unwrap();
         assert!(output.write_all(b"567").is_err());
         assert!(output.exceeded);
-        assert!(output.bytes.capacity() <= 6);
-        assert_eq!(output.bytes, b"1234");
+        assert_eq!(output.output, b"1234");
     }
 
     #[test]

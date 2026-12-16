@@ -161,6 +161,13 @@ impl MeshFace {
     /// `None` only when the projective map is singular (never observed).
     pub fn uv_xform(&self, side: Side, applied_size_in: (f64, f64)) -> Option<UvXform> {
         let (u_axis, v_axis) = face_frame(self.normal);
+        self.uv_xform_in_frame(side, applied_size_in, u_axis, v_axis)
+    }
+
+    /// Use the supplied texture plane basis instead of the face's own plane.
+    pub fn uv_xform_in_frame(
+        &self, side: Side, applied_size_in: (f64, f64), u_axis: [f64; 3], v_axis: [f64; 3],
+    ) -> Option<UvXform> {
         let k = match (&self.texture, side) {
             (Some(t), Side::Front) => t.front,
             (Some(t), Side::Back) => t.back,

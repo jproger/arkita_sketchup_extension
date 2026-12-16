@@ -1,6 +1,21 @@
 const MAX_ENTRIES: usize = 4096;
-const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_EXPANDED_BYTES: usize = 128 * 1024 * 1024;
+#[derive(Clone, Copy)]
+struct Limits {
+    compressed: usize,
+    entry: usize,
+    expanded: usize,
+}
+
+const CLIPBOARD: Limits = Limits {
+    compressed: crate::CLIPBOARD_FILE_LIMIT as usize,
+    entry: 64 * 1024 * 1024,
+    expanded: 128 * 1024 * 1024,
+};
+const FILE: Limits = Limits {
+    compressed: crate::IMPORT_FILE_LIMIT,
+    entry: crate::IMPORT_FILE_LIMIT,
+    expanded: 2 * crate::IMPORT_FILE_LIMIT,
+};
 const END_RECORD: usize = 22;
 const DIRECTORY_ENTRY: usize = 46;
 
@@ -17,13 +32,12 @@ struct Budget {
 }
 
 impl Budget {
-    fn add(&mut self, expanded: usize, compressed: usize, compressed_limit: usize) -> Result<(), ZipBudgetError> {
+    fn add(&mut self, expanded: usize, compressed: usize, limits: Limits) -> Result<(), ZipBudgetError> {
         use ZipBudgetError::TooLarge;
 
         self.expanded = self.expanded.checked_add(expanded).ok_or(TooLarge)?;
         self.compressed = self.compressed.checked_add(compressed).ok_or(TooLarge)?;
-        if expanded > MAX_ENTRY_BYTES || self.expanded > MAX_EXPANDED_BYTES
-            || self.compressed > compressed_limit
+        if expanded > limits.entry || self.expanded > limits.expanded || self.compressed > limits.compressed
         {
             return Err(TooLarge);
         }
@@ -39,7 +53,7 @@ fn long(bytes: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
 }
 
-pub fn check(bytes: &[u8], compressed_limit: usize) -> Result<(), ZipBudgetError> {
+pub fn check(bytes: &[u8], file_import: bool) -> Result<(), ZipBudgetError> {
     use ZipBudgetError::{Invalid, TooLarge};
 
     let end = bytes.len().checked_sub(END_RECORD).ok_or(Invalid)?;
@@ -72,6 +86,7 @@ pub fn check(bytes: &[u8], compressed_limit: usize) -> Result<(), ZipBudgetError
         return Err(TooLarge);
     }
     let mut budget = Budget::default();
+    let limits = if file_import { FILE } else { CLIPBOARD };
     for _ in 0..count {
         let entry = entries.get(..DIRECTORY_ENTRY).ok_or(Invalid)?;
         if !entry.starts_with(b"PK\x01\x02") || short(entry, 34) != 0 {
@@ -82,7 +97,7 @@ pub fn check(bytes: &[u8], compressed_limit: usize) -> Result<(), ZipBudgetError
         if short(entry, 10) == 0 && expanded != compressed {
             return Err(Invalid);
         }
-        budget.add(expanded, compressed, compressed_limit)?;
+        budget.add(expanded, compressed, limits)?;
         let next = DIRECTORY_ENTRY + short(entry, 28) + short(entry, 30) + short(entry, 32);
         entries = entries.get(next..).ok_or(Invalid)?;
     }
@@ -98,16 +113,15 @@ mod tests {
 
     #[test]
     fn budget_accumulates_entries_and_their_retained_compressed_data() {
-        let import_limit = crate::IMPORT_FILE_LIMIT as usize;
-        let clipboard_limit = crate::CLIPBOARD_FILE_LIMIT as usize;
         let mut budget = Budget::default();
-        budget.add(MAX_ENTRY_BYTES, import_limit / 2, import_limit).unwrap();
-        budget.add(MAX_ENTRY_BYTES, import_limit / 2, import_limit).unwrap();
-        assert_eq!(budget.add(0, 1, import_limit), Err(ZipBudgetError::TooLarge));
-        assert_eq!(budget.add(1, 0, import_limit), Err(ZipBudgetError::TooLarge));
+        budget.add(FILE.entry, FILE.compressed / 2, FILE).unwrap();
+        budget.add(FILE.entry, FILE.compressed / 2, FILE).unwrap();
+        assert_eq!(budget.add(0, 1, FILE), Err(ZipBudgetError::TooLarge));
+        assert_eq!(budget.add(1, 0, FILE), Err(ZipBudgetError::TooLarge));
+        assert_eq!(Budget::default().add(FILE.entry + 1, 0, FILE), Err(ZipBudgetError::TooLarge));
         let mut budget = Budget::default();
-        budget.add(clipboard_limit, clipboard_limit, clipboard_limit).unwrap();
-        assert_eq!(budget.add(1, 1, clipboard_limit), Err(ZipBudgetError::TooLarge));
-        assert_eq!(Budget::default().add(MAX_ENTRY_BYTES + 1, 0, import_limit), Err(ZipBudgetError::TooLarge));
+        budget.add(CLIPBOARD.entry, CLIPBOARD.compressed, CLIPBOARD).unwrap();
+        assert_eq!(budget.add(1, 1, CLIPBOARD), Err(ZipBudgetError::TooLarge));
+        assert_eq!(Budget::default().add(CLIPBOARD.entry + 1, 0, CLIPBOARD), Err(ZipBudgetError::TooLarge));
     }
 }

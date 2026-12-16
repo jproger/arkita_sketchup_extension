@@ -706,7 +706,7 @@ mod tests {
             let error = write_model(&input, version, 64).unwrap_err();
             assert!(error.contains(skpwright::output_budget::LIMIT_MESSAGE), "{version}: {error}");
             if version == "modern" {
-                crate::zip_budget::check(&bytes, crate::LIMIT as usize).unwrap();
+                crate::zip_budget::check(&bytes, false).unwrap();
             }
             let mut decoded = skpwright::texture_budget::limited(|| Model::parse(&bytes)).unwrap().unwrap();
             let images = decoded.materials.iter().filter_map(|material| match material {
@@ -752,7 +752,7 @@ mod tests {
             assert!((v + 1. / 3.).abs() < 1e-8, "{version} V: {v}");
             if version == "2020" {
                 let format = crate::ImportFormat::Stream(skpwright::Release::R2020);
-                let mut response = crate::ViewWriter { bytes: Vec::new(), limit: crate::LIMIT as usize, exceeded: false };
+                let mut response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
                 skpwright::StreamDocument::verify_bytes(&bytes).unwrap();
                 let mut damaged = bytes.clone();
                 damaged.pop();
@@ -764,7 +764,7 @@ mod tests {
                 oversized.outer.resize(513, 0);
                 root.mesh.faces.push(oversized);
                 crate::read_view(&mut response, &file_model, format, 4, true).unwrap();
-                let view: Value = serde_json::from_slice(&response.bytes).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
                 let warnings = view["warnings"].as_array().unwrap();
                 for warning in ["metadata", "textures", "faces"] {
                     assert!(warnings.iter().any(|entry| entry == warning));
@@ -775,11 +775,11 @@ mod tests {
                 let material = &view["materials"][face[1].as_u64().unwrap() as usize];
                 assert_eq!(material.as_array().unwrap().len(), 3);
                 assert_eq!(face.as_array().unwrap().len(), 8);
-                response.bytes.clear();
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
                 assert!(crate::read_view(&mut response, &decoded, format, 2, false).is_none());
-                response.bytes.clear();
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
                 crate::read_view(&mut response, &decoded, format, 3, false).unwrap();
-                let view: Value = serde_json::from_slice(&response.bytes).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
                 assert_eq!(view["format"], "archita-skp-view-v3");
                 let face = &view["meshes"][0][3][0];
                 let material = &view["materials"][face[1].as_u64().unwrap() as usize];
@@ -796,9 +796,9 @@ mod tests {
                 let texture = &mut decoded.geometry.iter_mut()
                     .find(|run| run.def_index.is_none()).unwrap().mesh.faces[0].texture;
                 texture.as_mut().unwrap().front[2] = 1e-17;
-                response.bytes.clear();
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
                 crate::read_view(&mut response, &decoded, format, 4, false).unwrap();
-                let view: Value = serde_json::from_slice(&response.bytes).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
                 assert_eq!(view["format"], "archita-skp-view-v4");
                 assert!(view["meshes"][0][3][0][8][0].as_array().unwrap().iter().any(|pair| {
                     (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
@@ -807,7 +807,7 @@ mod tests {
 
                 decoded.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap()
                     .mesh.faces[0].texture.as_mut().unwrap().front[2] = 1e-4;
-                response.bytes.clear();
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
                 assert!(crate::read_view(&mut response, &decoded, format, 4, false).is_none());
             }
         }

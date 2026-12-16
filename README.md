@@ -4,6 +4,8 @@
 
 Cette extension Windows x64 permet à Arkita d’importer des modèles SketchUp `.skp` et d’exporter des copies aux formats SketchUp 2017, 2019, 2020 et récent. Elle s’exécute dans un processus séparé. SketchUp est une marque de Trimble Inc.
 
+L’import accepte des fichiers jusqu’à 512 Mio ; les limites de mémoire et de conversion restent applicables aux modèles complexes.
+
 ### Compiler et tester
 
 Avec Rust 1.100.0 et les outils de compilation Visual C++ x64 disponibles dans le terminal, exécuter `cargo test --locked` puis `cargo build --locked --release`.
@@ -30,6 +32,8 @@ coordonnées UV que la version 3.
 ## English
 
 This Windows x64 extension lets Arkita import SketchUp `.skp` models and export copies in SketchUp 2017, 2019, 2020 and modern formats. It runs in a separate process. SketchUp is a trademark of Trimble Inc.
+
+Import accepts files up to 512 MiB; memory and conversion limits still apply to complex models.
 
 ### Build and test
 
