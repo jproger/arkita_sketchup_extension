@@ -7,6 +7,23 @@ pub fn working_budget(available: usize) -> usize { available / 4 }
 // This conservative allocation allowance is not a document-format limit.
 pub fn corner_capacity(available: usize) -> usize { working_budget(available) / 4096 }
 
+#[derive(Clone, Copy)]
+pub struct ImportBudget {
+    pub working: usize,
+    pub input: usize,
+    pub view: usize,
+    pub image: usize,
+    pub expanded: usize,
+    pub corners: usize,
+}
+impl ImportBudget {
+    pub fn from_available(available: usize) -> Self {
+        let working = working_budget(available);
+        Self { working, input: working / 8, view: working / 4,
+            image: working / 8, expanded: working / 2, corners: corner_capacity(available) }
+    }
+}
+
 #[cfg(windows)]
 pub fn available_physical() -> io::Result<usize> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -34,5 +51,11 @@ mod tests {
         assert_eq!(corner_capacity(4 * 4096 * 20480), 20480);
         assert_eq!(corner_capacity(4 * 4096 * 20480 / 2), 10240);
         assert_eq!(corner_capacity(0), 0);
+        let budget = ImportBudget::from_available(8 * 1024 * 1024 * 1024);
+        assert_eq!(budget.working, 2 * 1024 * 1024 * 1024);
+        assert_eq!(budget.input, 256 * 1024 * 1024);
+        assert_eq!(budget.view, 512 * 1024 * 1024);
+        assert_eq!(budget.image, 256 * 1024 * 1024);
+        assert_eq!(budget.expanded, 1024 * 1024 * 1024);
     }
 }

@@ -17,11 +17,6 @@ macro_rules! diagnostic {
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 // Keep the source and converted-view budgets in sync with the desktop file reader.
-const IMPORT_FILE_LIMIT: usize = 512 * 1024 * 1024;
-const FILE_VIEW_LIMIT: usize = 768 * 1024 * 1024;
-const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
-const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
-const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
 
@@ -203,13 +198,13 @@ fn write_face_coordinates(out: &mut ViewWriter<impl Write>, face: &MeshFace, sid
     out.write_all(if metadata { b"]}" } else { b"]" }).ok()
 }
 
-fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<usize>) {
+fn image_resources(model: &Model, image_limit: usize) -> (HashSet<usize>, HashSet<usize>, HashSet<usize>) {
     let runs: std::collections::HashMap<_, _> = model.geometry.iter()
         .filter_map(|run| Some((run.def_index?, run))).collect();
     let mut definitions = HashSet::new();
     let mut materials = HashSet::new();
     let mut image_material_references = HashSet::new();
-    let mut remaining = 16 * 1024 * 1024;
+    let mut remaining = image_limit;
     for (index, definition) in model.definitions.iter().enumerate() {
         if definition.kind != DefinitionKind::Image {
             continue;
@@ -224,7 +219,7 @@ fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<us
             references.insert(*material);
             let supported = matches!(model.materials.get(*material), Some(Material::Textured {
                 applied_size_in: Some((width, height)), image_bytes: Some(bytes), ..
-            }) if bytes.len() <= texture_budget::MAX_IMAGE_BYTES &&
+            }) if bytes.len() <= image_limit &&
                 (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")) &&
                 (1e-6..=1e6).contains(&(width * 0.0254)) &&
                 (1e-6..=1e6).contains(&(height * 0.0254)));
@@ -240,11 +235,14 @@ fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<us
         if !valid {
             continue;
         }
-        let added_bytes = required.difference(&materials).map(|&i| match &model.materials[i] {
-            Material::Textured { image_bytes: Some(bytes), .. } => bytes.len(),
-            _ => 0,
-        }).sum::<usize>();
-        if added_bytes > remaining || materials.union(&required).count() > 64 {
+        let Some(added_bytes) = required.difference(&materials).try_fold(0usize, |total, &i| {
+            let bytes = match &model.materials[i] {
+                Material::Textured { image_bytes: Some(bytes), .. } => bytes.len(),
+                _ => 0,
+            };
+            total.checked_add(bytes)
+        }) else { continue; };
+        if added_bytes > remaining {
             continue;
         }
         remaining -= added_bytes;
@@ -254,13 +252,13 @@ fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<us
     (definitions, materials, image_material_references)
 }
 
-fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool, source_corner_limit: usize) -> Option<()> {
+fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool, source_corner_limit: usize, image_limit: usize) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
     let legacy_file_import = file_import && !modern;
     let textured_clipboard = view_version >= 3 && !file_import;
     let homogeneous = view_version >= 5;
     let (image_definitions, image_materials, image_material_references) = if file_import && view_version >= 3 {
-        image_resources(model)
+        image_resources(model, image_limit)
     } else {
         (HashSet::new(), HashSet::new(), HashSet::new())
     };
@@ -306,7 +304,7 @@ fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportForm
                     else { diagnostic!("Unsupported texture image format"); return None; };
                 let (width, height) = (width * 0.0254, height * 0.0254);
                 if !(1e-6..=1e6).contains(&width) || !(1e-6..=1e6).contains(&height)
-                    || !(0.0..=1.0).contains(opacity) || image.len() > texture_budget::MAX_IMAGE_BYTES
+                    || !(0.0..=1.0).contains(opacity) || image.len() > image_limit
                 {
                     diagnostic!("Invalid texture dimensions, opacity or size");
                     return None;
@@ -603,12 +601,12 @@ fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportForm
     write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
 }
 
-fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> io::Result<()> {
-    let limit = if file_import { FILE_VIEW_LIMIT } else { LIMIT as usize };
+fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import: bool, budget: memory_budget::ImportBudget) -> io::Result<()> {
+    let limit = budget.view;
     let stdout = io::stdout().lock();
     let mut view = ViewWriter::new(io::BufWriter::with_capacity(256 * 1024, stdout), limit);
     if read_view(&mut view, model, format, view_version, file_import,
-        memory_budget::corner_capacity(memory_budget::available_physical()?)).is_none() {
+        budget.corners, budget.image).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
             std::process::exit(VIEW_LIMIT_EXIT);
@@ -642,8 +640,8 @@ fn read_file_source(mut input: impl BufRead, limit: usize) -> io::Result<Option<
     }
 }
 
-fn texture_limited<T>(read: impl FnOnce() -> T) -> T {
-    texture_budget::limited(read).unwrap_or_else(|error| {
+fn texture_limited<T>(budget: memory_budget::ImportBudget, read: impl FnOnce() -> T) -> T {
+    texture_budget::with_limits(budget.image, budget.image, read).unwrap_or_else(|error| {
         diagnostic!("{error}");
         std::process::exit(VIEW_LIMIT_EXIT);
     })
@@ -703,8 +701,9 @@ fn main() -> io::Result<()> {
     let mut arguments = std::env::args().skip(1);
     let operation = arguments.next().unwrap_or_default();
     let file_read = matches!(operation.as_str(), "read" | "read-uvq");
+    let budget = memory_budget::ImportBudget::from_available(memory_budget::available_physical()?);
     #[cfg(windows)]
-    let _process_budget = process_budget::ProcessBudget::apply(file_read).unwrap_or_else(|error| {
+    let _process_budget = process_budget::ProcessBudget::apply(file_read, budget.working).unwrap_or_else(|error| {
         diagnostic!("Unable to apply Windows conversion limits: {error}");
         std::process::exit(6);
     });
@@ -719,13 +718,14 @@ fn main() -> io::Result<()> {
     };
     let clipboard_read = operation.starts_with("read-clipboard");
     let limit = match operation.as_str() {
-        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" | "read-clipboard-v5" => CLIPBOARD_FILE_LIMIT + 4,
+        "read-clipboard" | "read-clipboard-v3" | "read-clipboard-v4" | "read-clipboard-v5" => budget.input.saturating_add(4) as u64,
         "write-model" | "write-clipboard" => 64 * 1024 * 1024,
         _ => LIMIT,
     };
     report_progress("read", None);
-    let bytes = if file_read {
-        read_file_source(io::stdin().lock(), IMPORT_FILE_LIMIT)?.unwrap_or_else(|| std::process::exit(SIZE_LIMIT_EXIT))
+    let bytes = if file_read || clipboard_read {
+        let limit = if clipboard_read { budget.input.saturating_add(4) } else { budget.input };
+        read_file_source(io::stdin().lock(), limit)?.unwrap_or_else(|| std::process::exit(SIZE_LIMIT_EXIT))
     } else {
         let mut bytes = Vec::new();
         io::stdin().lock().take(limit + 1).read_to_end(&mut bytes)?;
@@ -773,7 +773,7 @@ fn main() -> io::Result<()> {
         if operation != "read" || arguments.next().is_some() {
             std::process::exit(3);
         }
-        match zip_budget::check(bytes, file_read) {
+        match zip_budget::check(bytes, budget) {
             Ok(()) => {},
             Err(zip_budget::ZipBudgetError::Invalid) => std::process::exit(2),
             Err(zip_budget::ZipBudgetError::TooLarge) => {
@@ -790,7 +790,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Archive grammar check failed: {error}");
             std::process::exit(3);
         }
-        let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
+        let Ok(model) = texture_limited(budget, || document.model()) else { std::process::exit(2) };
         drop(document);
         if let Some(diagnostic) = model.diagnostics.iter().find(|diagnostic| {
             diagnostic.is_desync() || matches!(diagnostic, Diagnostic::NewerRevision { .. })
@@ -799,7 +799,7 @@ fn main() -> io::Result<()> {
             std::process::exit(3);
         }
         let version = if !clipboard_read && view_version < 4 && model.geometry.iter().any(|run| !run.images.is_empty()) { 4 } else { view_version };
-        return write_view(&model, ImportFormat::Zip, version, !clipboard_read);
+        return write_view(&model, ImportFormat::Zip, version, !clipboard_read, budget);
     }
     if operation == "read" && !clipboard_read && arguments.next().is_none() {
         if detect_container(bytes) != Container::Stream {
@@ -812,18 +812,18 @@ fn main() -> io::Result<()> {
             diagnostic!("Unsupported stream release");
             std::process::exit(3)
         }
-        fn file_textures<T>(read: impl FnOnce() -> T) -> T {
-            texture_budget::with_limits(LEGACY_FILE_IMAGE_LIMIT, LEGACY_FILE_IMAGE_TOTAL, read)
+        fn file_textures<T>(budget: memory_budget::ImportBudget, read: impl FnOnce() -> T) -> T {
+            texture_budget::with_limits(budget.image, budget.image, read)
                 .unwrap_or_else(|error| {
                     diagnostic!("{error}");
                     std::process::exit(VIEW_LIMIT_EXIT)
                 })
         }
-        if let Err(error) = file_textures(|| StreamDocument::verify_bytes(bytes)) {
+        if let Err(error) = file_textures(budget, || StreamDocument::verify_bytes(bytes)) {
             diagnostic!("File grammar check failed: {error}");
             std::process::exit(2);
         }
-        let model = match file_textures(|| Model::parse(bytes)) {
+        let model = match file_textures(budget, || Model::parse(bytes)) {
             Ok(model) => model,
             Err(error) => {
                 diagnostic!("Stream model cannot be read: {error}");
@@ -835,11 +835,11 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release), view_version.max(4), true);
+        return write_view(&model, ImportFormat::Stream(release), view_version.max(4), true, budget);
     }
-    let Ok(mut document) = texture_limited(|| StreamDocument::open(bytes)) else { std::process::exit(2) };
-    let Ok(model) = texture_limited(|| document.model()) else { std::process::exit(2) };
-    if let Err(error) = texture_limited(|| document.verify()) {
+    let Ok(mut document) = texture_limited(budget, || StreamDocument::open(bytes)) else { std::process::exit(2) };
+    let Ok(model) = texture_limited(budget, || document.model()) else { std::process::exit(2) };
+    if let Err(error) = texture_limited(budget, || document.verify()) {
         diagnostic!("File grammar check failed: {error}");
         std::process::exit(3);
     }
@@ -849,7 +849,7 @@ fn main() -> io::Result<()> {
             diagnostic!("Incomplete model");
             std::process::exit(3);
         }
-        return write_view(&model, ImportFormat::Stream(release), view_version, false);
+        return write_view(&model, ImportFormat::Stream(release), view_version, false, budget);
     }
     if release != Release::R2020 {
         diagnostic!("Expected SKP 2020");
@@ -922,7 +922,7 @@ fn main() -> io::Result<()> {
             std::process::exit(3);
         }
     }
-    if texture_limited(|| document.verify()).is_err() { std::process::exit(3); }
+    if texture_limited(budget, || document.verify()).is_err() { std::process::exit(3); }
     let output = document.write();
     if output.len() != bytes.len() || bytes.iter().zip(&output).enumerate().any(|(i, (a, b))| {
         a != b && coordinates.range(..=i).next_back().is_none_or(|offset| i - offset >= 8)
@@ -999,7 +999,7 @@ mod file_view_tests {
             }
             let parsed = Model::parse(&bytes).unwrap();
             let mut out = ViewWriter::new(Vec::new(), 32768);
-            assert!(read_view(&mut out, &parsed, format, 4, true, 2048).is_some());
+            assert!(read_view(&mut out, &parsed, format, 4, true, 2048, texture_budget::MAX_IMAGE_BYTES).is_some());
             let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
             let expected_warnings = if matches!(format, ImportFormat::Zip) {
                 serde_json::json!(["presentation"])
@@ -1065,7 +1065,7 @@ mod file_view_tests {
             }
             let parsed = Model::parse(&bytes).unwrap();
             let mut out = ViewWriter::new(Vec::new(), 32768);
-            assert!(read_view(&mut out, &parsed, ImportFormat::Zip, 5, true, 2048).is_some());
+            assert!(read_view(&mut out, &parsed, ImportFormat::Zip, 5, true, 2048, texture_budget::MAX_IMAGE_BYTES).is_some());
             let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
             let data = &view["meshes"][0][3][0][8];
             let [front, back] = if flags == [3, 2] {
@@ -1105,7 +1105,7 @@ mod file_view_tests {
         model.geometry[2].topology.images_placed = 1;
         let format = ImportFormat::Stream(Release::R2020);
         let mut out = ViewWriter::new(Vec::new(), 4096);
-        assert!(read_view(&mut out, &model, format, 4, true, 2048).is_some());
+        assert!(read_view(&mut out, &model, format, 4, true, 2048, texture_budget::MAX_IMAGE_BYTES).is_some());
         let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
         assert_eq!(view["warnings"], serde_json::json!(["images"]));
         assert_eq!(view["definitions"], serde_json::json!([["Component", "", false]]));
@@ -1114,7 +1114,7 @@ mod file_view_tests {
         assert_eq!(view["meshes"][1][0], -1);
         assert_eq!(view["placementExport"], false);
         out = ViewWriter::new(Vec::new(), 4096);
-        assert!(read_view(&mut out, &model, format, 4, false, 2048).is_none());
+        assert!(read_view(&mut out, &model, format, 4, false, 2048, texture_budget::MAX_IMAGE_BYTES).is_none());
     }
 }
 

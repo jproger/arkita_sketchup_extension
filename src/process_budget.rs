@@ -11,26 +11,26 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub struct ProcessBudget(HANDLE);
 
 impl ProcessBudget {
-    pub fn apply(file_import: bool) -> io::Result<Self> {
+    pub fn apply(file_import: bool, memory_limit: usize) -> io::Result<Self> {
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
         let budget = Self(job);
-        budget.set_limits(file_import)?;
+        budget.set_limits(file_import, memory_limit)?;
         if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(budget)
     }
 
-    fn set_limits(&self, file_import: bool) -> io::Result<()> {
+    fn set_limits(&self, file_import: bool, memory_limit: usize) -> io::Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
         let seconds = if file_import { 180 } else { 60 };
         limits.BasicLimitInformation.PerProcessUserTimeLimit = seconds * 10_000_000;
-        limits.ProcessMemoryLimit = crate::memory_budget::working_budget(crate::memory_budget::available_physical()?);
+        limits.ProcessMemoryLimit = memory_limit;
         if limits.ProcessMemoryLimit == 0 { return Err(io::Error::other("insufficient available memory")); }
 
         let applied = unsafe {
