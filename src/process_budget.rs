@@ -7,8 +7,6 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
-const FILE_IMPORT_MEMORY_LIMIT: usize = 4 * 1024 * 1024 * 1024;
 
 pub struct ProcessBudget(HANDLE);
 
@@ -32,7 +30,8 @@ impl ProcessBudget {
             JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
         let seconds = if file_import { 180 } else { 60 };
         limits.BasicLimitInformation.PerProcessUserTimeLimit = seconds * 10_000_000;
-        limits.ProcessMemoryLimit = if file_import { FILE_IMPORT_MEMORY_LIMIT } else { DEFAULT_MEMORY_LIMIT };
+        limits.ProcessMemoryLimit = crate::memory_budget::working_budget(crate::memory_budget::available_physical()?);
+        if limits.ProcessMemoryLimit == 0 { return Err(io::Error::other("insufficient available memory")); }
 
         let applied = unsafe {
             SetInformationJobObject(

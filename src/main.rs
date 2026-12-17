@@ -9,6 +9,7 @@ mod export;
 #[cfg(windows)]
 mod process_budget;
 mod zip_budget;
+mod memory_budget;
 
 macro_rules! diagnostic {
     ($($arg:tt)*) => { report_diagnostic(format_args!($($arg)*)) };
@@ -21,8 +22,6 @@ const FILE_VIEW_LIMIT: usize = 768 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
 const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
-// Desktop triangulates larger source contours before storing them as editable faces.
-const SOURCE_FACE_CORNER_LIMIT: usize = 2048;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
 
@@ -255,7 +254,7 @@ fn image_resources(model: &Model) -> (HashSet<usize>, HashSet<usize>, HashSet<us
     (definitions, materials, image_material_references)
 }
 
-fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool) -> Option<()> {
+fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool, source_corner_limit: usize) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
     let legacy_file_import = file_import && !modern;
     let textured_clipboard = view_version >= 3 && !file_import;
@@ -492,7 +491,7 @@ fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportForm
         out.write_all(b"],[").ok()?;
         let mut written_faces = 0;
         for face in &run.mesh.faces {
-            let ring_limit = if view_version >= 4 { SOURCE_FACE_CORNER_LIMIT } else { 128 };
+            let ring_limit = if view_version >= 4 { source_corner_limit } else { 128 };
             let rings = || std::iter::once(&face.outer).chain(&face.holes);
             let boundary_size = rings().try_fold(0_usize, |count, ring| count.checked_add(ring.len()));
             if rings().any(|ring| !(3..=ring_limit).contains(&ring.len())) ||
@@ -608,7 +607,8 @@ fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import
     let limit = if file_import { FILE_VIEW_LIMIT } else { LIMIT as usize };
     let stdout = io::stdout().lock();
     let mut view = ViewWriter::new(io::BufWriter::with_capacity(256 * 1024, stdout), limit);
-    if read_view(&mut view, model, format, view_version, file_import).is_none() {
+    if read_view(&mut view, model, format, view_version, file_import,
+        memory_budget::corner_capacity(memory_budget::available_physical()?)).is_none() {
         if view.exceeded {
             diagnostic!("Converted view exceeds the output budget");
             std::process::exit(VIEW_LIMIT_EXIT);
@@ -999,7 +999,7 @@ mod file_view_tests {
             }
             let parsed = Model::parse(&bytes).unwrap();
             let mut out = ViewWriter::new(Vec::new(), 32768);
-            assert!(read_view(&mut out, &parsed, format, 4, true).is_some());
+            assert!(read_view(&mut out, &parsed, format, 4, true, 2048).is_some());
             let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
             let expected_warnings = if matches!(format, ImportFormat::Zip) {
                 serde_json::json!(["presentation"])
@@ -1065,7 +1065,7 @@ mod file_view_tests {
             }
             let parsed = Model::parse(&bytes).unwrap();
             let mut out = ViewWriter::new(Vec::new(), 32768);
-            assert!(read_view(&mut out, &parsed, ImportFormat::Zip, 5, true).is_some());
+            assert!(read_view(&mut out, &parsed, ImportFormat::Zip, 5, true, 2048).is_some());
             let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
             let data = &view["meshes"][0][3][0][8];
             let [front, back] = if flags == [3, 2] {
@@ -1105,7 +1105,7 @@ mod file_view_tests {
         model.geometry[2].topology.images_placed = 1;
         let format = ImportFormat::Stream(Release::R2020);
         let mut out = ViewWriter::new(Vec::new(), 4096);
-        assert!(read_view(&mut out, &model, format, 4, true).is_some());
+        assert!(read_view(&mut out, &model, format, 4, true, 2048).is_some());
         let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
         assert_eq!(view["warnings"], serde_json::json!(["images"]));
         assert_eq!(view["definitions"], serde_json::json!([["Component", "", false]]));
@@ -1114,7 +1114,7 @@ mod file_view_tests {
         assert_eq!(view["meshes"][1][0], -1);
         assert_eq!(view["placementExport"], false);
         out = ViewWriter::new(Vec::new(), 4096);
-        assert!(read_view(&mut out, &model, format, 4, false).is_none());
+        assert!(read_view(&mut out, &model, format, 4, false, 2048).is_none());
     }
 }
 
