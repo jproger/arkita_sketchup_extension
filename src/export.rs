@@ -761,7 +761,7 @@ mod tests {
                 let root = file_model.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap();
                 root.relationships.push([1, 2]);
                 let mut oversized = root.mesh.faces[0].clone();
-                oversized.outer.resize(513, 0);
+                oversized.outer.resize(crate::SOURCE_FACE_CORNER_LIMIT + 1, 0);
                 root.mesh.faces.push(oversized);
                 crate::read_view(&mut response, &file_model, format, 4, true).unwrap();
                 let view: Value = serde_json::from_slice(&response.output).unwrap();

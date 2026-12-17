@@ -21,6 +21,8 @@ const FILE_VIEW_LIMIT: usize = 768 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const LEGACY_FILE_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
 const CLIPBOARD_FILE_LIMIT: u64 = 32 * 1024 * 1024;
+// Desktop triangulates larger source contours before storing them as editable faces.
+const SOURCE_FACE_CORNER_LIMIT: usize = 2048;
 const SIZE_LIMIT_EXIT: i32 = 4;
 const VIEW_LIMIT_EXIT: i32 = 5;
 
@@ -490,7 +492,7 @@ fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportForm
         out.write_all(b"],[").ok()?;
         let mut written_faces = 0;
         for face in &run.mesh.faces {
-            let ring_limit = if view_version >= 4 { 512 } else { 128 };
+            let ring_limit = if view_version >= 4 { SOURCE_FACE_CORNER_LIMIT } else { 128 };
             let rings = || std::iter::once(&face.outer).chain(&face.holes);
             let boundary_size = rings().try_fold(0_usize, |count, ring| count.checked_add(ring.len()));
             if rings().any(|ring| !(3..=ring_limit).contains(&ring.len())) ||
