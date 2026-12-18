@@ -1,5 +1,9 @@
 # Extension SketchUp pour Arkita / SketchUp extension for Arkita
 
+![Icône de l’extension / Extension icon](assets/sketchup-icon.webp)
+
+![Modèle architectural et vue filaire / Architectural model and wireframe](assets/sketchup-preview.webp)
+
 ## Français
 
 Cette extension Windows x64 permet à Arkita d’importer des modèles SketchUp `.skp` et d’exporter des copies aux formats SketchUp 2017, 2019, 2020 et récent. Elle s’exécute dans un processus séparé. SketchUp est une marque de Trimble Inc.
