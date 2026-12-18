@@ -59,7 +59,7 @@ fn lookup<T: Copy>(map: &HashMap<&str, T>, value: &Value) -> Result<T> {
     let id = text(value)?;
     map.get(id)
         .copied()
-        .ok_or_else(|| format!("Unresolved record {id}"))
+        .ok_or_else(|| format!("Unresolved record {}", id.chars().take(128).collect::<String>()))
 }
 
 fn optional<T: Copy>(map: &HashMap<&str, T>, value: &Value) -> Result<Option<T>> {
@@ -274,6 +274,8 @@ fn build_model(doc: &Value) -> Result<Model> {
 
     let mut materials = HashMap::new();
     let mut textured_materials = HashMap::new();
+    let mut images: HashMap<&str, (usize, std::sync::Arc<Vec<u8>>)> = HashMap::new();
+    let mut image_bytes_remaining = skpwright::texture_budget::MAX_TOTAL_BYTES;
     let appearance = array(&doc["appearance"])?;
     let resources = appearance
         .iter()
@@ -295,10 +297,26 @@ fn build_model(doc: &Value) -> Result<Model> {
         let skp_material = if let Some(texture) = optional(&resources, &material["textureId"])? {
             let placement = TexturePlacement::new(texture)?;
             let image = lookup(&resources, &texture["imageId"])?;
-            let resource = lookup(&resources, &image["resourceId"])?;
-            let image_bytes = STANDARD
-                .decode(text(&resource["storage"]["base64"])?)
-                .map_err(|error| error.to_string())?;
+            let resource_id = text(&image["resourceId"])?;
+            let next_image = images.len();
+            let (image_index, image_bytes) = match images.entry(resource_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let resource = lookup(&resources, &image["resourceId"])?;
+                    let encoded = text(&resource["storage"]["base64"])?;
+                    let bytes = encoded.as_bytes();
+                    if bytes.len() % 4 != 0 { return Err("Invalid texture encoding".into()); }
+                    let padding = bytes.iter().rev().take(2).take_while(|&&byte| byte == b'=').count();
+                    let length = bytes.len() / 4 * 3 - padding;
+                    if length > skpwright::texture_budget::MAX_IMAGE_BYTES || length > image_bytes_remaining {
+                        return Err("SketchUp images exceed the conversion budget".into());
+                    }
+                    let mut decoded = vec![0; length];
+                    STANDARD.decode_slice(bytes, &mut decoded).map_err(|error| error.to_string())?;
+                    image_bytes_remaining -= length;
+                    entry.insert((next_image, std::sync::Arc::new(decoded))).clone()
+                }
+            };
             let extension = if image_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 "png"
             } else if image_bytes.starts_with(b"\xff\xd8\xff") {
@@ -310,7 +328,7 @@ fn build_model(doc: &Value) -> Result<Model> {
             textured_materials.insert(slot, placement);
             Material::Textured {
                 name,
-                texture: Some(format!("arkita-texture-{slot}.{extension}")),
+                texture: Some(format!("arkita-texture-{image_index}.{extension}")),
                 applied_size_in,
                 jpeg_quality: None,
                 image_bytes: Some(image_bytes),
@@ -633,17 +651,16 @@ fn build_model(doc: &Value) -> Result<Model> {
     Ok(model)
 }
 
-pub fn write_model(json: &[u8], version: &str) -> Result<Vec<u8>> {
+pub fn write_model(json: &[u8], version: &str, output_limit: usize) -> Result<Vec<u8>> {
     let document = serde_json::from_slice(json).map_err(|error| error.to_string())?;
     let model = build_model(&document)?;
-    let result = match version {
+    let (bytes, notes) = skpwright::output_budget::limited(output_limit, || match version {
         "2017" => model.to_release(Release::R2017),
         "2019" => model.to_release(Release::R2019),
         "2020" => model.to_release(Release::R2020),
         "modern" => model.to_archive(ArchiveTarget::ByContent),
-        _ => return Err("Unknown SKP export version".into()),
-    };
-    let (bytes, notes) = result.map_err(|error| error.to_string())?;
+        _ => Err(skpwright::Error("Unknown SKP export version".into())),
+    }).map_err(|error| error.to_string())?;
     if !notes.is_empty() {
         return Err(notes.join("; "));
     }
@@ -668,7 +685,8 @@ mod tests {
                 {"id":"image","kind":"imageAsset","resourceId":"image-data"},
                 {"id":"tile","kind":"texture","imageId":"image","width":2,"height":3,"rotationDegrees":30},
                 {"id":"paint","kind":"material","name":"Checker","textureId":"tile","colorRgba8":[255,255,255,255],
-                    "useOpacity":true,"opacity":0.65}
+                    "useOpacity":true,"opacity":0.65},
+                {"id":"paint-second","kind":"material","name":"Checker second","textureId":"tile","colorRgba8":[255,255,255,255]}
             ],
             "hierarchy": [{"id":"root","kind":"definition","ownedCollectionId":"drawing"}],
             "geometry": [
@@ -683,8 +701,20 @@ mod tests {
             ]
         });
         for version in ["2017", "2019", "2020", "modern"] {
-            let bytes = write_model(&serde_json::to_vec(&document).unwrap(), version).unwrap();
-            let decoded = Model::parse(&bytes).unwrap();
+            let input = serde_json::to_vec(&document).unwrap();
+            let bytes = write_model(&input, version, crate::LIMIT as usize).unwrap();
+            let error = write_model(&input, version, 64).unwrap_err();
+            assert!(error.contains(skpwright::output_budget::LIMIT_MESSAGE), "{version}: {error}");
+            if version == "modern" {
+                crate::zip_budget::check(&bytes, crate::memory_budget::ImportBudget::from_available(8 * 1024 * 1024 * 1024)).unwrap();
+            }
+            let mut decoded = skpwright::texture_budget::limited(|| Model::parse(&bytes)).unwrap().unwrap();
+            let images = decoded.materials.iter().filter_map(|material| match material {
+                Material::Textured { image_bytes, .. } => image_bytes.as_ref(),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(images.len(), 2, "{version}");
+            assert!(std::sync::Arc::ptr_eq(images[0], images[1]), "{version} duplicated a shared texture");
             let face = &decoded
                 .geometry
                 .iter()
@@ -702,7 +732,7 @@ mod tests {
                 panic!("Lost face texture in {version}")
             };
             assert_eq!(
-                image_bytes.as_ref().unwrap(),
+                image_bytes.as_deref().unwrap(),
                 &STANDARD.decode(png).unwrap(),
                 "{version}"
             );
@@ -720,6 +750,66 @@ mod tests {
                 face.texture
             );
             assert!((v + 1. / 3.).abs() < 1e-8, "{version} V: {v}");
+            if version == "2020" {
+                let format = crate::ImportFormat::Stream(skpwright::Release::R2020);
+                let mut response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
+                skpwright::StreamDocument::verify_bytes(&bytes).unwrap();
+                let mut damaged = bytes.clone();
+                damaged.pop();
+                assert!(skpwright::StreamDocument::verify_bytes(&damaged).is_err());
+                let mut file_model = decoded.clone();
+                let root = file_model.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap();
+                root.relationships.push([1, 2]);
+                let mut oversized = root.mesh.faces[0].clone();
+                oversized.outer.resize(2049, 0);
+                root.mesh.faces.push(oversized);
+                crate::read_view(&mut response, &file_model, format, 4, true, 2048, skpwright::texture_budget::MAX_IMAGE_BYTES).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
+                let warnings = view["warnings"].as_array().unwrap();
+                for warning in ["metadata", "textures", "faces"] {
+                    assert!(warnings.iter().any(|entry| entry == warning));
+                }
+                assert_eq!(view["placementExport"], false);
+                assert_eq!(view["meshes"][0][3].as_array().unwrap().len(), 1);
+                let face = &view["meshes"][0][3][0];
+                let material = &view["materials"][face[1].as_u64().unwrap() as usize];
+                assert_eq!(material.as_array().unwrap().len(), 3);
+                assert_eq!(face.as_array().unwrap().len(), 8);
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
+                assert!(crate::read_view(&mut response, &decoded, format, 2, false, 2048, skpwright::texture_budget::MAX_IMAGE_BYTES).is_none());
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
+                crate::read_view(&mut response, &decoded, format, 3, false, 2048, skpwright::texture_budget::MAX_IMAGE_BYTES).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
+                assert_eq!(view["format"], "archita-skp-view-v3");
+                let face = &view["meshes"][0][3][0];
+                let material = &view["materials"][face[1].as_u64().unwrap() as usize];
+                assert_eq!(material[3]["mediaType"], "image/png");
+                assert_eq!(material[3]["image"], png);
+                assert!(face[8][1].is_null());
+                let coordinates = face[8][0].as_array().unwrap();
+                assert_eq!(coordinates.len(), 3);
+                assert!(coordinates.iter().any(|pair| {
+                    (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
+                        (pair[1].as_f64().unwrap() - v).abs() < 1e-8
+                }));
+
+                let texture = &mut decoded.geometry.iter_mut()
+                    .find(|run| run.def_index.is_none()).unwrap().mesh.faces[0].texture;
+                texture.as_mut().unwrap().front[2] = 1e-17;
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
+                crate::read_view(&mut response, &decoded, format, 4, false, 2048, skpwright::texture_budget::MAX_IMAGE_BYTES).unwrap();
+                let view: Value = serde_json::from_slice(&response.output).unwrap();
+                assert_eq!(view["format"], "archita-skp-view-v4");
+                assert!(view["meshes"][0][3][0][8][0].as_array().unwrap().iter().any(|pair| {
+                    (pair[0].as_f64().unwrap() - u).abs() < 1e-8 &&
+                        (pair[1].as_f64().unwrap() - v).abs() < 1e-8
+                }));
+
+                decoded.geometry.iter_mut().find(|run| run.def_index.is_none()).unwrap()
+                    .mesh.faces[0].texture.as_mut().unwrap().front[2] = 1e-4;
+                response = crate::ViewWriter::new(Vec::new(), crate::LIMIT as usize);
+                assert!(crate::read_view(&mut response, &decoded, format, 4, false, 2048, skpwright::texture_budget::MAX_IMAGE_BYTES).is_none());
+            }
         }
     }
 }
