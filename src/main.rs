@@ -1167,7 +1167,7 @@ mod file_view_tests {
         let root = GeometryRun { placed: vec![PlacedInstance { pid: 101, defref: 10, transform: identity, ..Default::default() }], ..Default::default() };
         let parent = GeometryRun { def_index: Some(10), placed: vec![
             PlacedInstance { pid: 102, defref: 20, transform: identity, ..Default::default() },
-            PlacedInstance { pid: 103, defref: 20, transform: identity, ..Default::default() },
+            PlacedInstance { pid: 103, defref: 20, transform: identity, hidden: true, ..Default::default() },
         ], ..Default::default() };
         let mut child = GeometryRun { def_index: Some(20), ..Default::default() };
         child.mesh.vertices = vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]];
