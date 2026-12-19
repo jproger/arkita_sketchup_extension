@@ -252,6 +252,66 @@ fn image_resources(model: &Model, image_limit: usize) -> (HashSet<usize>, HashSe
     (definitions, materials, image_material_references)
 }
 
+// Preserve the Dynamic Components dictionary without interpreting its
+// SketchUp-specific formula language in the transport process.
+fn dynamic_value(value: &skpwright::Value) -> Option<serde_json::Value> {
+    use skpwright::Value;
+    use serde_json::Value as Json;
+    Some(match value {
+        Value::Text(value) => Json::String(value.clone()),
+        Value::Int(value) => Json::from(*value),
+        Value::Double(value) => Json::Number(serde_json::Number::from_f64(*value)?),
+        Value::Float(value) => Json::Number(serde_json::Number::from_f64(f64::from(*value))?),
+        Value::Bool(value) => Json::Bool(*value),
+        Value::Nil => Json::Null,
+        Value::Array(values) => Json::Array(values.iter().filter_map(dynamic_value).collect()),
+        _ => return None,
+    })
+}
+
+fn write_dynamic_components(
+    out: &mut ViewWriter<impl Write>, model: &Model, definition_indices: &[Option<usize>], modern: bool,
+) -> Option<()> {
+    use skpwright::Owner;
+    let key = |slot: Option<usize>, pid: u32| -> Option<usize> {
+        if modern { (pid != 0).then_some(pid as usize) } else { slot }
+    };
+    let instances: std::collections::HashMap<_, _> = model.instances.iter().enumerate()
+        .filter_map(|(index, instance)| Some((key(instance.slot, instance.pid)?, index)))
+        .collect();
+    let mut count = 0;
+    for attributes in &model.dictionaries {
+        let owner = match attributes.owner {
+            Owner::Definition(index) => definition_indices.get(index).copied().flatten().map(|i| ("definition", i)),
+            Owner::Instance(run, index) => model.geometry.get(run)
+                .and_then(|run| run.placed.get(index))
+                .and_then(|placed| key(placed.slot, placed.pid))
+                .and_then(|key| instances.get(&key).copied())
+                .map(|i| ("instance", i)),
+            _ => None,
+        };
+        let Some((kind, index)) = owner else { continue; };
+        for dictionary in &attributes.dictionaries {
+            if !dictionary.name.eq_ignore_ascii_case("dynamic_attributes") { continue; }
+            if count == 0 { out.write_all(b",\"dynamicComponents\":[").ok()?; }
+            out.separate(count)?;
+            count += 1;
+            write!(out, "[\"{kind}\",{index},{{").ok()?;
+            let mut field = 0;
+            for (name, value) in &dictionary.entries {
+                let Some(value) = dynamic_value(value) else { continue; };
+                out.separate(field)?;
+                field += 1;
+                write!(out, "{}:", JsonString(name)).ok()?;
+                serde_json::to_writer(&mut *out, &value).ok()?;
+            }
+            out.write_all(b"}]").ok()?;
+        }
+    }
+    if count > 0 { out.write_all(b"]").ok()?; }
+    Some(())
+}
+
 fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportFormat, view_version: u8, file_import: bool, source_corner_limit: usize, image_limit: usize) -> Option<()> {
     let modern = matches!(format, ImportFormat::Zip);
     let legacy_file_import = file_import && !modern;
@@ -598,7 +658,9 @@ fn read_view(out: &mut ViewWriter<impl Write>, model: &Model, format: ImportForm
     }
     let placement_export = !textured_clipboard && !has_placed_images &&
         matches!(format, ImportFormat::Stream(Release::R2020)) && warnings.is_empty();
-    write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}}}").ok()
+    write!(out, "],\"placementExport\":{placement_export},\"warnings\":{warnings:?}").ok()?;
+    write_dynamic_components(out, model, &definition_indices, modern)?;
+    out.write_all(b"}").ok()
 }
 
 fn write_view(model: &Model, format: ImportFormat, view_version: u8, file_import: bool, budget: memory_budget::ImportBudget) -> io::Result<()> {
@@ -1090,6 +1152,59 @@ mod file_view_tests {
         }
         let (u, _) = zip_projection_frame([0., 0.00085, (1.0_f64 - 0.00085_f64.powi(2)).sqrt()]);
         assert_eq!(u, [1., 0., 0.]);
+    }
+
+    #[test]
+    fn dynamic_dictionaries_follow_definitions_and_placements_in_both_formats() {
+        use skpwright::{Attributes, Dictionary, Owner, Value};
+        let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.,0.,0.,0.,1.];
+        let mut model = Model::default();
+        model.definitions = vec![
+            Definition { name: "Fixture".into(), map_index: Some(10), ..Default::default() },
+            Definition { name: "Nested".into(), map_index: Some(20), ..Default::default() },
+        ];
+        model.definition_links = vec![(10,0),(20,1)];
+        let root = GeometryRun { placed: vec![PlacedInstance { pid: 101, defref: 10, transform: identity, ..Default::default() }], ..Default::default() };
+        let parent = GeometryRun { def_index: Some(10), placed: vec![
+            PlacedInstance { pid: 102, defref: 20, transform: identity, ..Default::default() },
+            PlacedInstance { pid: 103, defref: 20, transform: identity, ..Default::default() },
+        ], ..Default::default() };
+        let mut child = GeometryRun { def_index: Some(20), ..Default::default() };
+        child.mesh.vertices = vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]];
+        child.mesh.edges = [(0,1),(1,2),(2,0)].into_iter().enumerate()
+            .map(|(i,(v0,v1))| MeshEdge { pid: 200+i as u32, v0,v1,..Default::default() }).collect();
+        child.mesh.faces.push(MeshFace { pid: 203, outer: vec![0,1,2], ..Default::default() });
+        model.geometry = vec![root,parent,child];
+        let attrs = |owner, entries| Attributes { owner, dictionaries: vec![Dictionary { name: "dynamic_attributes".into(), entries, ..Default::default() }] };
+        model.dictionaries = vec![
+            attrs(Owner::Definition(0), vec![("_name".into(),Value::Text("Fixture".into())),("_lengthunits".into(),Value::Text("CENTIMETERS".into())),("leny".into(),Value::Double(10.)),("_leny_access".into(),Value::Text("LIST".into())),("_leny_options".into(),Value::Text("&25.4%20cm=10&50.8%20cm=20&".into()))]),
+            attrs(Owner::Instance(1,0), vec![("_name".into(),Value::Text("Nested".into())),("_lengthunits".into(),Value::Text("CENTIMETERS".into())),("hidden".into(),Value::Int(0)),("_hidden_formula".into(),Value::Text("Fixture!LenY=50.8".into()))]),
+            attrs(Owner::Instance(1,1), vec![("_name".into(),Value::Text("Second".into())),("_lengthunits".into(),Value::Text("CENTIMETERS".into())),("hidden".into(),Value::Int(1)),("_hidden_formula".into(),Value::Text("Fixture!LenY=25.4".into()))]),
+        ];
+        for (format, bytes) in [
+            (ImportFormat::Stream(Release::R2020), StreamDocument::from_model(&model, Release::R2020).unwrap().write()),
+            (ImportFormat::Zip, Document::from_model(&model).unwrap().write().unwrap()),
+        ] {
+            let parsed = Model::parse(&bytes).unwrap();
+            let mut out = ViewWriter::new(Vec::new(),32768);
+            assert!(read_view(&mut out,&parsed,format,5,true,2048,texture_budget::MAX_IMAGE_BYTES).is_some());
+            let view: serde_json::Value = serde_json::from_slice(&out.output).unwrap();
+            let rows = view["dynamicComponents"].as_array().unwrap();
+            let definition = rows.iter().find(|row| row[0]=="definition").unwrap();
+            assert_eq!(view["definitions"][definition[1].as_u64().unwrap() as usize][0],"Fixture");
+            assert_eq!(definition[2]["leny"],10.);
+            let instance = rows.iter().find(|row| row[0]=="instance").unwrap();
+            assert_eq!(instance[2]["_hidden_formula"],"Fixture!LenY=50.8");
+            let placed = &view["instances"][instance[1].as_u64().unwrap() as usize];
+            assert_eq!(view["definitions"][placed[1].as_u64().unwrap() as usize][0],"Nested");
+            let second = rows.iter().find(|row| row[0]=="instance" && row[2]["_name"]=="Second").unwrap();
+            assert_ne!(second[1],instance[1]);
+            assert_eq!(second[2]["_hidden_formula"],"Fixture!LenY=25.4");
+            if let Some(directory) = std::env::var_os("ARKITA_DYNAMIC_COMPONENT_FIXTURES") {
+                let name = match format { ImportFormat::Stream(_) => "dynamic-2020.skp", ImportFormat::Zip => "dynamic-2026.skp" };
+                std::fs::write(std::path::Path::new(&directory).join(name), &bytes).unwrap();
+            }
+        }
     }
 
     #[test]

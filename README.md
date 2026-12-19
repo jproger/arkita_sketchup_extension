@@ -20,6 +20,8 @@ Avec Rust 1.100.0 et les outils de compilation Visual C++ x64 disponibles dans l
 2. Créer la variable d’environnement utilisateur `ARCHITA_LOCAL_SKP_BRIDGE` avec le chemin absolu de l’exécutable, puis redémarrer Arkita depuis une session Windows ayant pris en compte ce changement.
 3. Dans **Plan**, le filtre SketchUp apparaît dans **Ouvrir** et **Importer**. **Exporter** propose les formats SketchUp annoncés par l’extension. Le descripteur est lu par les versions d’Arkita qui prennent en charge le protocole de déclaration des formats. Le collage depuis SketchUp et la copie vers SketchUp utilisent le convertisseur sur ces mêmes versions.
 
+Depuis la version 0.1.8, l’import et le collage transmettent les dictionnaires d’attributs des composants dynamiques, y compris les formules, valeurs et listes de choix, aux versions compatibles d’Arkita.
+
 L’import et l’export ne couvrent pas tous les éléments d’un fichier SketchUp. Conserver le fichier d’origine pour les échanges.
 
 Pour le collage de matériaux texturés, l’hôte peut demander `read-clipboard-v3`.
@@ -48,6 +50,8 @@ With Rust 1.100.0 and the x64 Visual C++ build tools available in your terminal,
 1. Copy `target/release/archita-skp-local-bridge.exe` and `arkita-sketchup-extension.json` to the same folder.
 2. Set the user environment variable `ARCHITA_LOCAL_SKP_BRIDGE` to the executable’s absolute path, then restart Arkita from a Windows session that has picked up the change.
 3. In the **Drawing** menu, the SketchUp filter appears in **Open** and **Import**. **Export** lists the SketchUp formats declared by the extension. Arkita versions that implement the format declaration protocol read the descriptor. On those versions, the converter also handles pasting from SketchUp and copying to SketchUp.
+
+Starting with version 0.1.8, file import and clipboard paste also transmit dynamic component attribute dictionaries, including formulas, values and choice lists, to compatible Arkita versions.
 
 Some SketchUp features are outside the import and export coverage. Keep the original file when exchanging models.
 
